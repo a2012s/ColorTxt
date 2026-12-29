@@ -409,13 +409,16 @@ async function exportReport() {
     </section>
 
     <!-- 接地聊天 -->
-    <section v-if="result" class="analysisSection analysisChat">
+    <section class="analysisSection analysisChat">
       <div class="analysisSectionTitle">针对性聊天（依据拆文结果 + 原文检索）</div>
       <div ref="chatListRef" class="chatList">
         <div v-for="(m, i) in chatMessages" :key="i" class="chatMsg" :class="m.role">
           <div class="chatBubble">{{ m.content }}</div>
         </div>
-        <div v-if="chatMessages.length === 0" class="hint">
+        <div v-if="!result && chatMessages.length === 0" class="hint">
+          先选择章节范围并「开始拆文」，完成后可针对拆文结果与原文提问。
+        </div>
+        <div v-else-if="chatMessages.length === 0" class="hint">
           例如：「主角的目标什么时候转变的？」「第几章的冲突最强？」「王彪和林越的关系怎么变化的？」
         </div>
       </div>
@@ -423,11 +426,15 @@ async function exportReport() {
         <input
           v-model="chatQuestion"
           class="chatInput"
-          placeholder="针对拆文结果提问…"
-          :disabled="chatStreaming"
+          :placeholder="result ? '针对拆文结果提问…' : '先完成一次拆文，再提问'"
+          :disabled="chatStreaming || !result"
           @keydown.enter="void sendQuestion()"
         />
-        <button class="primaryBtn" :disabled="chatStreaming || !chatQuestion.trim()" @click="void sendQuestion()">
+        <button
+          class="primaryBtn"
+          :disabled="chatStreaming || !result || !chatQuestion.trim()"
+          @click="void sendQuestion()"
+        >
           发送
         </button>
       </div>
@@ -441,7 +448,8 @@ async function exportReport() {
   flex-direction: column;
   gap: 10px;
   padding: 10px 12px;
-  height: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   font-size: 12px;
 }

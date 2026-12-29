@@ -148,6 +148,7 @@ export function useNovelAnalysis(opts: {
   const chatMessages = ref<Array<{ role: "user" | "assistant"; content: string }>>([]);
   const chatStreaming = ref(false);
   const chatRequestIdRef = ref(0);
+  let chatOffFns: Array<() => void> = [];
 
   async function ask(question: string) {
     const run = currentRun.value;
@@ -162,21 +163,23 @@ export function useNovelAnalysis(opts: {
     const offChunk = window.colorTxt.ai.onChatChunk((ev) => {
       if (ev.requestId === requestId) assistantMsg.content += ev.delta;
     });
+    const cleanup = () => {
+      for (const fn of chatOffFns) fn();
+      chatOffFns = [];
+    };
+    chatOffFns = [offChunk];
     const offDone = window.colorTxt.ai.onChatDone((ev) => {
       if (ev.requestId !== requestId) return;
       chatStreaming.value = false;
-      offChunk();
-      offDone();
-      offErr();
+      cleanup();
     });
     const offErr = window.colorTxt.ai.onChatError((ev) => {
       if (ev.requestId !== requestId) return;
       chatStreaming.value = false;
       assistantMsg.content += `\n\n（错误：${ev.message}）`;
-      offChunk();
-      offDone();
-      offErr();
+      cleanup();
     });
+    chatOffFns.push(offDone, offErr);
 
     const resp = await window.colorTxt.analysis.chatStart({
       requestId,
@@ -192,9 +195,7 @@ export function useNovelAnalysis(opts: {
     if (!resp.ok) {
       chatStreaming.value = false;
       assistantMsg.content = resp.error;
-      offChunk();
-      offDone();
-      offErr();
+      cleanup();
     }
   }
 
@@ -226,6 +227,9 @@ export function useNovelAnalysis(opts: {
   onBeforeUnmount(() => {
     offAnalysisEvent?.();
     offAnalysisEvent = undefined;
+    for (const fn of chatOffFns) fn();
+    chatOffFns = [];
+    chatStreaming.value = false;
   });
 
   return {
