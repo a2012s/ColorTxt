@@ -80,6 +80,7 @@ export function registerAnalysisIpcHandlers(): void {
             chapters: p.chapters,
             chat,
             signal: ac.signal,
+            showThinking: p.showThinking === true,
             onEvent: (ev: AnalysisEvent) => {
               if (!webContents.isDestroyed()) {
                 webContents.send("analysis:event", { requestId, ...ev });

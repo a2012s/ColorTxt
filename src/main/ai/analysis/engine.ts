@@ -11,6 +11,7 @@ import type {
   AnalysisRunResult,
 } from "@shared/analysisTypes";
 import { ExtractionError, extractWindow } from "./extract";
+import type { ExtractThinkingEvent } from "./extract";
 import { buildChunks, coverRatio, layoutChapters, DEFAULT_ANALYSIS_CHUNKING } from "./chunker";
 import { mergeExtractions } from "./merge";
 import { computePacing } from "./metrics";
@@ -38,6 +39,8 @@ export interface AnalysisEngineOptions {
   chapters: AnalysisChapterInput[];
   chat: AIChatEndpoint;
   signal?: AbortSignal;
+  /** 抽取时是否让模型先思考（思考过程经 thinking 事件实时推给面板；默认关，省预算更稳） */
+  showThinking?: boolean;
   onEvent: (ev: AnalysisEvent) => void;
 }
 
@@ -48,7 +51,7 @@ function chapterRangeLabel(indices: number[]): string {
 }
 
 export async function runAnalysis(opts: AnalysisEngineOptions): Promise<AnalysisRun> {
-  const { bookHash, filePath, fileName, fromChapter, count, chapters, chat, signal, onEvent } = opts;
+  const { bookHash, filePath, fileName, fromChapter, count, chapters, chat, signal, onEvent, showThinking } = opts;
 
   if (chapters.length === 0) {
     throw new AnalysisEngineError("ANALYSIS_EMPTY_RANGE", "章节范围内没有正文可拆");
@@ -96,6 +99,47 @@ export async function runAnalysis(opts: AnalysisEngineOptions): Promise<Analysis
   // 2) 并发波次抽取
   const results = new Map<string, import("./extract").WindowExtraction>();
   const failedChunks: string[] = [];
+
+  /**
+   * 思考过程按块攒够一定长度再发，避免每个 token 一次 IPC（53 窗口 × 上万字会把主线程打满）。
+   * 面板只保留每个窗口的尾部文本，攒批后仍然能看出「模型在想什么 / 想偏了没有」。
+   */
+  const createThinkingSink = (chunkId: string, chapterRange: string) => {
+    let pending = "";
+    const flush = () => {
+      if (!pending) return;
+      emit({ type: "thinking", chunkId, chapterRange, phase: "delta", delta: pending });
+      pending = "";
+    };
+    return (ev: ExtractThinkingEvent) => {
+      if (ev.kind === "start") {
+        flush();
+        emit({
+          type: "thinking",
+          chunkId,
+          chapterRange,
+          phase: "start",
+          attempt: ev.attempt,
+          note: `${ev.note} · ${ev.windowChars} 字`,
+        });
+      } else if (ev.kind === "delta") {
+        pending += ev.text;
+        if (pending.length >= 480) flush();
+      } else {
+        flush();
+        emit({
+          type: "thinking",
+          chunkId,
+          chapterRange,
+          phase: "end",
+          attempt: ev.attempt,
+          ok: ev.ok,
+          reason: ev.reason,
+          chars: ev.reasoningChars,
+        });
+      }
+    };
+  };
   for (let waveStart = 0; waveStart < chunks.length; waveStart += CONCURRENCY) {
     checkAborted();
     const wave = chunks.slice(waveStart, waveStart + CONCURRENCY);
@@ -108,6 +152,8 @@ export async function runAnalysis(opts: AnalysisEngineOptions): Promise<Analysis
           text: chunk.text,
           chapterIndices: chunk.chapterIndices,
           signal,
+          showThinking: showThinking === true,
+          onThinking: createThinkingSink(chunk.chunkId, chapterRangeLabel(chunk.chapterIndices)),
         }),
       ),
     );
@@ -125,7 +171,9 @@ export async function runAnalysis(opts: AnalysisEngineOptions): Promise<Analysis
         failedChunks.push(chunk.chunkId);
         const err = outcome.reason;
         coverageWarnings.push(
-          `${chunk.chunkId} 抽取失败：${err instanceof ExtractionError ? err.code : "LLM_ERROR"}`,
+          `${chunk.chunkId} 抽取失败：${err instanceof ExtractionError ? err.code : "LLM_ERROR"}${
+            err instanceof Error ? `（${err.message.slice(0, 180)}）` : ""
+          }`,
         );
       }
     });

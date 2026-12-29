@@ -14,7 +14,11 @@ import {
 import {
   applyOpenAiCompatAuthHeaders,
 } from "@shared/apiEndpointPresets";
-import { resolveAgentDeepThinkingParams } from "./chatThinking";
+import {
+  extractReasoningFromStreamDelta,
+  resolveAgentDeepThinkingParams,
+  resolveDeepThinkingExtraBody,
+} from "./chatThinking";
 
 function normalizeBase(u: string): string {
   return u.replace(/\/+$/, "");
@@ -395,6 +399,124 @@ export async function chatCompletionOnce(opts: {
   const text = extractNonStreamAssistantContent(parsed).trim();
   if (!text) throw new Error("模型未返回正文");
   return { text, usage: extractUsageFromChatJson(parsed) };
+}
+
+export type StreamOnceDelta = { kind: "reasoning" | "content"; text: string };
+
+export type StreamOnceResult = {
+  content: string;
+  reasoning: string;
+  finishReason: string | null;
+  /** 是否因为 max_tokens 被截断（finish_reason === "length"） */
+  truncated: boolean;
+};
+
+/**
+ * 通用「一次性流式调用」：供拆文这类结构化任务使用。
+ *
+ * 与 `streamChatCompletion` 的区别：
+ * - 不绑定 WebContents，增量通过回调交给调用方（拆文用它把思考过程推给渲染层）；
+ * - 同时返回 reasoning 与 content，调用方能据此判断「模型把预算全花在思考上」；
+ * - `thinking: false` 时按厂商映射显式关闭思考（实测本机模型关闭后 4096 预算即可完整吐 JSON，
+ *   不关闭则 4096/8192/16384 全被 reasoning 吃光、content 恒为 0）。
+ */
+export async function streamCompletionOnce(opts: {
+  chat: AIChatEndpoint;
+  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+  temperature?: number;
+  maxTokens?: number;
+  thinking?: boolean;
+  signal?: AbortSignal;
+  onDelta?: (delta: StreamOnceDelta) => void;
+}): Promise<StreamOnceResult> {
+  const url = `${normalizeBase(opts.chat.baseUrl)}/chat/completions`;
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (opts.chat.apiKey.trim()) {
+    applyOpenAiCompatAuthHeaders(headers, opts.chat.baseUrl, opts.chat.apiKey);
+  }
+  const model = opts.chat.model.trim();
+  if (!model) throw new Error("未配置对话模型");
+
+  const extraBody = resolveDeepThinkingExtraBody(opts.chat.baseUrl, opts.thinking === true);
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers,
+    signal: opts.signal,
+    body: JSON.stringify({
+      model,
+      messages: opts.messages,
+      temperature: opts.temperature ?? 0.2,
+      max_tokens: opts.maxTokens ?? opts.chat.maxTokens,
+      stream: true,
+      ...extraBody,
+    }),
+  });
+
+  if (!res.ok || !res.body) {
+    const raw = res.body ? await res.text().catch(() => "") : "";
+    let message = `HTTP ${res.status}: ${raw.slice(0, 600)}`;
+    if (raw.trim()) {
+      try {
+        const extracted = extractSseErrorMessage(JSON.parse(raw) as unknown);
+        if (extracted) message = extracted;
+      } catch {
+        /* 保留原始 HTTP 文案 */
+      }
+    }
+    throw new Error(message);
+  }
+
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  let content = "";
+  let reasoning = "";
+  let finishReason: string | null = null;
+
+  const handleFrame = (frame: string): boolean => {
+    const json = parseSseFrameJson(frame);
+    if (!json || typeof json !== "object") return false;
+    const o = json as Record<string, unknown>;
+    const ch0 = Array.isArray(o.choices) ? o.choices[0] : undefined;
+    if (!ch0 || typeof ch0 !== "object") return false;
+    const c = ch0 as Record<string, unknown>;
+    if (typeof c.finish_reason === "string") finishReason = c.finish_reason;
+    const delta = c.delta && typeof c.delta === "object"
+      ? (c.delta as Record<string, unknown>)
+      : undefined;
+    const think = extractReasoningFromStreamDelta(delta);
+    if (think) {
+      reasoning += think;
+      opts.onDelta?.({ kind: "reasoning", text: think });
+    }
+    const text = delta && typeof delta.content === "string" ? delta.content : "";
+    if (text) {
+      content += text;
+      opts.onDelta?.({ kind: "content", text });
+    }
+    return false;
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let nx: ReturnType<typeof extractNextDoubleNewline>;
+    while ((nx = extractNextDoubleNewline(buf)).frame !== null) {
+      const frame = nx.frame;
+      buf = nx.rest;
+      handleFrame(frame);
+    }
+  }
+  if (buf.trim()) handleFrame(buf.trim());
+
+  return {
+    content,
+    reasoning,
+    finishReason,
+    truncated: finishReason === "length",
+  };
 }
 
 export async function streamChatCompletion(opts: {

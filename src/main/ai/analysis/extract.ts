@@ -1,6 +1,6 @@
 /** 单窗口 LLM 抽取：调用、JSON 解析、字段校正、证据回填、补抽（移植自 chaiwenAgent extractor.py）。 */
 
-import { chatCompletionOnce } from "../chat/chat";
+import { streamCompletionOnce } from "../chat/chat";
 import type { AIChatEndpoint } from "@shared/aiTypes";
 import { ANALYSIS_SUPPLEMENT_SYSTEM, ANALYSIS_SYSTEM_PROMPT, buildAnalysisUserPrompt, buildSupplementUserPrompt } from "./prompt";
 import { iterSentences, Utf16Mapper } from "./textUtil";
@@ -306,55 +306,219 @@ export function voteGenre(text: string): { primary: string | null; secondary: st
   };
 }
 
-const RETRY_DELAYS = [1000, 2000];
+/**
+ * 抽取阶段的最小输出预算。
+ *
+ * 实测（金庸第 7 章 6000 字窗口，deepseek-v4.1-flash-1214）：
+ * - 不关思考：max_tokens 4096 / 8192 / 16384 全部被 reasoning 吃光（reasoning_tokens = 预算，
+ *   text_tokens = 0，finish_reason = length），content 恒为空；
+ * - 关思考（enable_thinking=false）：4096 预算下 finish_reason=stop，一次吐完 9410 字符合法 JSON。
+ * 所以这里给结构化抽取一个独立预算下限，不再直接吃聊天配置里的 4096。
+ */
+export const EXTRACT_MIN_TOKENS = 8192;
+/** 补抽同样按这个下限走：字段少但窗口文本一样长，便宜不了多少 */
+const EXTRACT_SUPPLEMENT_TOKENS = 4096;
+/**
+ * 开思考那一档的预算上限（字节省着花）。
+ * 实测该端点不关思考时 4096/8192/16384 都会被思考吃满并返回空正文，
+ * 所以「开思考」这一档注定要浪费一次调用：把它的预算压到 4096，只为把思考过程流出来给人看，
+ * 真正的结构化输出交给第二档（关思考 + 8192）。
+ */
+const THINKING_SAMPLE_TOKENS = 4096;
+/** 窗口切半的下限：再小就没有结构可拆了 */
+const SPLIT_MIN_CHARS = 800;
 
-async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
-      clearTimeout(t);
-      reject(new Error("aborted"));
-    }, { once: true });
+export type JsonCaller = (opts: {
+  chat: AIChatEndpoint;
+  system: string;
+  user: string;
+  signal?: AbortSignal;
+  thinking: boolean;
+  maxTokens: number;
+  onDelta?: (delta: { kind: "reasoning" | "content"; text: string }) => void;
+}) => Promise<{ content: string; reasoning: string; truncated: boolean }>;
+
+export const defaultJsonCaller: JsonCaller = async (o) => {
+  const res = await streamCompletionOnce({
+    chat: o.chat,
+    messages: [
+      { role: "system", content: o.system },
+      { role: "user", content: o.user },
+    ],
+    temperature: 0.2,
+    maxTokens: o.maxTokens,
+    thinking: o.thinking,
+    signal: o.signal,
+    onDelta: o.onDelta,
   });
-}
+  return { content: res.content, reasoning: res.reasoning, truncated: res.truncated };
+};
 
-async function callLlmJson(
-  chat: AIChatEndpoint,
-  system: string,
-  user: string,
-  signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
-  let lastError: Error | null = null;
-  for (let attempt = 0; attempt <= 2; attempt++) {
-    if (signal?.aborted) throw new ExtractionError("ANALYSIS_ABORTED", "已中止");
-    try {
-      const { text } = await chatCompletionOnce({
-        chat,
-        messages: [
-          { role: "system", content: system },
-          { role: "user", content: user },
-        ],
-        temperature: 0.2,
-        signal,
-      });
-      const parsed = extractJsonBlock(text);
-      if (parsed) return parsed;
-      lastError = new ExtractionError("ANALYSIS_JSON_INVALID", "模型输出不是合法 JSON");
-    } catch (e) {
-      if (e instanceof ExtractionError) throw e;
-      lastError = e instanceof Error ? e : new Error(String(e));
+/** 抽取期间推给渲染层的思考 / 生成过程（拆文面板实时 Markdown） */
+export type ExtractThinkingEvent =
+  | { kind: "start"; attempt: number; windowChars: number; thinking: boolean; note: string }
+  | { kind: "delta"; channel: "reasoning" | "content"; text: string }
+  | {
+      kind: "end";
+      attempt: number;
+      ok: boolean;
+      reason: string;
+      reasoningChars: number;
+      contentChars: number;
+    };
+
+/**
+ * 在句末标点处把窗口切成两半（找不到标点就按字数对半切）。
+ * 返回的两个片段首尾相接、无重叠，拼回去与原文逐字相等。
+ */
+export function splitWindowText(text: string): Array<{ text: string; offset: number }> {
+  if (text.length < SPLIT_MIN_CHARS * 2) return [{ text, offset: 0 }];
+  const mid = Math.floor(text.length / 2);
+  const window = 600;
+  let cut = -1;
+  for (let d = 0; d <= window; d++) {
+    const forward = mid + d;
+    if (forward < text.length && "。！？…」』”".includes(text[forward]!)) {
+      cut = forward + 1;
+      break;
     }
-    if (attempt < RETRY_DELAYS.length) {
-      try {
-        await sleep(RETRY_DELAYS[attempt]!, signal);
-      } catch {
-        throw new ExtractionError("ANALYSIS_ABORTED", "已中止");
-      }
+    const backward = mid - d;
+    if (backward > 0 && "。！？…」』”".includes(text[backward - 1]!)) {
+      cut = backward;
+      break;
     }
   }
-  throw lastError instanceof ExtractionError
-    ? lastError
-    : new ExtractionError("ANALYSIS_LLM_FAILED", lastError?.message ?? "模型调用失败");
+  if (cut <= 0 || cut >= text.length) cut = mid;
+  return [
+    { text: text.slice(0, cut), offset: 0 },
+    { text: text.slice(cut), offset: cut },
+  ];
+}
+
+/** 半窗抽取的偏移是相对半窗的，合并前平移回整窗坐标 */
+export function shiftExtraction(extraction: WindowExtraction, offset: number): WindowExtraction {
+  if (offset === 0) return extraction;
+  return {
+    ...extraction,
+    beats: extraction.beats.map((b) => ({
+      ...b,
+      char_start: b.char_start + offset,
+      char_end: b.char_end + offset,
+    })),
+    highlights: extraction.highlights.map((h) => ({
+      ...h,
+      char_offset: h.char_offset + offset,
+    })),
+  };
+}
+
+/** 合并半窗结果：数组相接，摘要取较长的一条 */
+export function mergeWindowExtractions(list: WindowExtraction[]): WindowExtraction {
+  if (list.length === 0) {
+    return {
+      beats: [],
+      highlights: [],
+      characters: [],
+      relations: [],
+      window_summary: "",
+      genre_primary: null,
+      genre_secondary: [],
+      genre_confidence: 0,
+      chapter_indices: [],
+    };
+  }
+  if (list.length === 1) return list[0]!;
+  const summaries = list.map((e) => e.window_summary).filter(Boolean);
+  return {
+    beats: list.flatMap((e) => e.beats).sort((a, b) => a.char_start - b.char_start),
+    highlights: list.flatMap((e) => e.highlights).sort((a, b) => a.char_offset - b.char_offset),
+    characters: list.flatMap((e) => e.characters),
+    relations: list.flatMap((e) => e.relations),
+    window_summary: summaries.sort((a, b) => b.length - a.length)[0] ?? "",
+    genre_primary: list.find((e) => e.genre_primary)?.genre_primary ?? null,
+    genre_secondary: list.flatMap((e) => e.genre_secondary),
+    genre_confidence: Math.max(...list.map((e) => e.genre_confidence)),
+    chapter_indices: list.flatMap((e) => e.chapter_indices),
+  };
+}
+
+interface AttemptOutcome {
+  extraction: WindowExtraction | null;
+  /** 失败原因：empty / truncated / json-invalid / llm-error */
+  reason: string;
+  contentChars: number;
+  reasoningChars: number;
+  /** 模型原文片段，供结果告警里给出证据 */
+  snippet: string;
+}
+
+async function attemptOnce(opts: {
+  caller: JsonCaller;
+  chat: AIChatEndpoint;
+  system: string;
+  user: string;
+  signal?: AbortSignal;
+  thinking: boolean;
+  maxTokens: number;
+  windowText: string;
+  chapterIndices: number[];
+  onDelta?: (delta: { kind: "reasoning" | "content"; text: string }) => void;
+}): Promise<AttemptOutcome> {
+  let res: { content: string; reasoning: string; truncated: boolean };
+  try {
+    res = await opts.caller({
+      chat: opts.chat,
+      system: opts.system,
+      user: opts.user,
+      signal: opts.signal,
+      thinking: opts.thinking,
+      maxTokens: opts.maxTokens,
+      onDelta: opts.onDelta,
+    });
+  } catch (e) {
+    if (e instanceof ExtractionError) throw e;
+    if (opts.signal?.aborted) throw new ExtractionError("ANALYSIS_ABORTED", "已中止");
+    const message = e instanceof Error ? e.message : String(e);
+    return {
+      extraction: null,
+      reason: `llm-error: ${message.slice(0, 160)}`,
+      contentChars: 0,
+      reasoningChars: 0,
+      snippet: "",
+    };
+  }
+
+  const content = res.content.trim();
+  const reasoningChars = res.reasoning.length;
+  if (!content) {
+    // 预算被思考吃光：这不是网络问题，必须与「模型没吐 JSON」分开报，否则看不出根因
+    return {
+      extraction: null,
+      reason: res.truncated ? "truncated-empty" : "empty-content",
+      contentChars: 0,
+      reasoningChars,
+      snippet: res.reasoning.slice(0, 160),
+    };
+  }
+
+  const parsed = extractJsonBlock(content);
+  if (!parsed) {
+    return {
+      extraction: null,
+      reason: res.truncated ? "truncated-json" : "json-invalid",
+      contentChars: content.length,
+      reasoningChars,
+      snippet: content.slice(-160),
+    };
+  }
+
+  return {
+    extraction: coerceWindowExtraction(parsed, opts.chapterIndices, opts.windowText),
+    reason: "",
+    contentChars: content.length,
+    reasoningChars,
+    snippet: "",
+  };
 }
 
 export interface ExtractWindowOptions {
@@ -364,40 +528,149 @@ export interface ExtractWindowOptions {
   text: string; // 窗口原文（UTF-16 切片）
   chapterIndices: number[];
   signal?: AbortSignal;
+  /** 是否让模型先思考（思考会实时推到拆文面板；开启时若预算被吃光会自动关思考重试） */
+  showThinking?: boolean;
+  /** 测试注入点 */
+  callJson?: JsonCaller;
+  onThinking?: (ev: ExtractThinkingEvent) => void;
 }
 
-/** 抽取一个窗口：主调用 → 字段校正 → 证据回填 → 必要时补抽。 */
+/**
+ * 抽取一个窗口：主调用 → 字段校正 → 证据回填 → 必要时补抽。
+ *
+ * 三档重试，逐档换策略而不是原地重发同一句提示词（同提示词重发只会复现同一次截断）：
+ * 1) 按调用方设置决定是否开思考，预算取下限 8192；
+ * 2) 关思考 + 同预算（结构化抽取不需要长推理，实测这一步即可把「9 个整窗失败」救回来）；
+ * 3) 窗口在句末标点处切半，各抽一次后按偏移合并，避免小模型窗口过大整体报废。
+ */
 export async function extractWindow(opts: ExtractWindowOptions): Promise<WindowExtraction> {
+  const caller = opts.callJson ?? defaultJsonCaller;
+  const budget = Math.max(opts.chat.maxTokens ?? 0, EXTRACT_MIN_TOKENS);
+  const thinking = opts.showThinking === true;
+  const emit = (ev: ExtractThinkingEvent) => {
+    try {
+      opts.onThinking?.(ev);
+    } catch {
+      /* 观察通道失败不影响抽取 */
+    }
+  };
+
   const userPrompt = buildAnalysisUserPrompt({
     fileName: opts.fileName,
     chapterRange: opts.chapterRange,
     text: opts.text,
   });
-  const raw = await callLlmJson(opts.chat, ANALYSIS_SYSTEM_PROMPT, userPrompt, opts.signal);
-  let extraction = coerceWindowExtraction(raw, opts.chapterIndices, opts.text);
 
-  // 主调用只返回 beats 时，补抽 highlights/characters/relations
+  const runAttempt = async (
+    attempt: number,
+    label: string,
+    useThinking: boolean,
+    text: string,
+    chapterIndices: number[],
+  ): Promise<AttemptOutcome> => {
+    const attemptBudget = useThinking ? Math.min(budget, THINKING_SAMPLE_TOKENS) : budget;
+    emit({
+      kind: "start",
+      attempt,
+      windowChars: text.length,
+      thinking: useThinking,
+      note: label,
+    });
+    const outcome = await attemptOnce({
+      caller,
+      chat: opts.chat,
+      system: ANALYSIS_SYSTEM_PROMPT,
+      user:
+        text === opts.text
+          ? userPrompt
+          : buildAnalysisUserPrompt({
+              fileName: opts.fileName,
+              chapterRange: opts.chapterRange,
+              text,
+            }),
+      signal: opts.signal,
+      thinking: useThinking,
+      maxTokens: attemptBudget,
+      windowText: text,
+      chapterIndices,
+      onDelta: (delta) => emit({ kind: "delta", channel: delta.kind, text: delta.text }),
+    });
+    emit({
+      kind: "end",
+      attempt,
+      ok: outcome.extraction !== null,
+      reason: outcome.reason,
+      reasoningChars: outcome.reasoningChars,
+      contentChars: outcome.contentChars,
+    });
+    return outcome;
+  };
+
+  // 档 1：按调用方设置（默认关思考；开启时顺便把思考过程推给面板）
+  let outcome = await runAttempt(1, thinking ? "开思考 · 主抽取" : "关思考 · 主抽取", thinking, opts.text, opts.chapterIndices);
+  if (outcome.extraction) return await finalize(outcome.extraction, opts);
+
+  // 档 2：关思考重试（预算被 reasoning 吃光的典型情形）
+  if (!opts.signal?.aborted) {
+    outcome = await runAttempt(2, "关思考 · 重试", false, opts.text, opts.chapterIndices);
+    if (outcome.extraction) return await finalize(outcome.extraction, opts);
+  }
+
+  // 档 3：窗口切半
+  if (!opts.signal?.aborted) {
+    const parts = splitWindowText(opts.text);
+    if (parts.length > 1) {
+      const pieces: WindowExtraction[] = [];
+      for (const part of parts) {
+        const half = await runAttempt(3, "窗口切半", false, part.text, opts.chapterIndices);
+        if (half.extraction) pieces.push(shiftExtraction(half.extraction, part.offset));
+      }
+      if (pieces.length > 0) return await finalize(mergeWindowExtractions(pieces), opts);
+    }
+  }
+
+  const code = outcome.reason.startsWith("truncated")
+    ? "ANALYSIS_OUTPUT_TRUNCATED"
+    : outcome.reason.startsWith("llm-error")
+      ? "ANALYSIS_LLM_FAILED"
+      : "ANALYSIS_JSON_INVALID";
+  throw new ExtractionError(
+    code,
+    `窗口抽取失败（${outcome.reason}；思考 ${outcome.reasoningChars} 字符，正文 ${outcome.contentChars} 字符；模型原文末尾「${outcome.snippet.slice(0, 60)}」）`,
+  );
+}
+
+/** 主抽取成功后的补抽与兜底（原逻辑保持不变） */
+async function finalize(extraction: WindowExtraction, opts: ExtractWindowOptions): Promise<WindowExtraction> {
+  const caller = opts.callJson ?? defaultJsonCaller;
   const needsSupplement =
     extraction.beats.length > 0 &&
     extraction.highlights.length === 0 &&
     extraction.characters.length === 0 &&
     extraction.relations.length === 0;
-  if (needsSupplement) {
+
+  if (needsSupplement && !opts.signal?.aborted) {
     try {
-      const suppRaw = await callLlmJson(
-        opts.chat,
-        ANALYSIS_SUPPLEMENT_SYSTEM,
-        buildSupplementUserPrompt({
+      const suppRaw = await attemptOnce({
+        caller,
+        chat: opts.chat,
+        system: ANALYSIS_SUPPLEMENT_SYSTEM,
+        user: buildSupplementUserPrompt({
           fileName: opts.fileName,
           chapterRange: opts.chapterRange,
           text: opts.text,
         }),
-        opts.signal,
-      );
-      const supp = coerceWindowExtraction(suppRaw, opts.chapterIndices, opts.text);
-      extraction.highlights = supp.highlights;
-      extraction.characters = supp.characters;
-      extraction.relations = supp.relations;
+        signal: opts.signal,
+        thinking: false,
+        maxTokens: Math.max(opts.chat.maxTokens ?? 0, EXTRACT_SUPPLEMENT_TOKENS),
+        windowText: opts.text,
+        chapterIndices: opts.chapterIndices,
+      });
+      if (suppRaw.extraction) {
+        extraction.highlights = suppRaw.extraction.highlights;
+        extraction.characters = suppRaw.extraction.characters;
+        extraction.relations = suppRaw.extraction.relations;
+      }
     } catch {
       // 补抽失败不阻断主流程
     }

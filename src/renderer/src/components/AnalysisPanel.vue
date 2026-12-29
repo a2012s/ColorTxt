@@ -2,7 +2,8 @@
 /** 拆文面板：章节范围选择（n ~ n+m）→ 拆文 → 结果（节点/爽点/人物/关系/节奏/质量）→ 接地聊天。
  * 仅通过 window.colorTxt.analysis / ai  IPC 与主进程交互。 */
 
-import { computed, nextTick, ref, toRef } from "vue";
+import { computed, nextTick, ref, toRef, watch } from "vue";
+import AiMarkdown from "./AiMarkdown.vue";
 import type { Chapter } from "../chapter";
 import type ReaderMain from "../components/ReaderMain.vue";
 import { useNovelAnalysis } from "../composables/useNovelAnalysis";
@@ -35,6 +36,11 @@ const {
   rangeLabel,
   chatMessages,
   chatStreaming,
+  showThinking,
+  setShowThinking,
+  thinkingWindows,
+  thinkingTotalChars,
+  thinkingTruncatedCount,
   start,
   abort,
   loadRun,
@@ -71,6 +77,32 @@ const activeResultTab = ref<ResultTab>("beats");
 
 const chatQuestion = ref("");
 const chatListRef = ref<HTMLElement | null>(null);
+
+// ------------------------------------------------ 思考过程展示
+const thinkingOpen = ref(true);
+const thinkingBoxRef = ref<HTMLElement | null>(null);
+const thinkingFollow = ref(true);
+
+const liveThinking = computed(() =>
+  thinkingWindows.value.filter((w) => w.status === "streaming" && w.text),
+);
+
+watch(
+  () => [thinkingTotalChars.value, liveThinking.value.length],
+  async () => {
+    if (!thinkingOpen.value || !thinkingFollow.value) return;
+    await nextTick();
+    const box = thinkingBoxRef.value;
+    if (box) box.scrollTop = box.scrollHeight;
+  },
+);
+
+function onThinkingScroll() {
+  const box = thinkingBoxRef.value;
+  if (!box) return;
+  // 用户往上翻就暂停跟随，翻回底部再恢复
+  thinkingFollow.value = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+}
 
 const BEAT_LABELS: Record<string, string> = {
   hook_open: "开篇钩子",
@@ -230,6 +262,68 @@ async function exportReport() {
       <div v-if="status === 'error'" class="hintError">{{ errorMessage }}</div>
       <div v-if="status === 'idle'" class="hint">
         选择章节范围后开始拆文；需要先在「设置 → AI 阅读助手」配置对话模型与 Key。
+      </div>
+      <label class="thinkingToggle" :class="{ disabled: running }">
+        <input
+          type="checkbox"
+          :checked="showThinking"
+          :disabled="running"
+          @change="setShowThinking(($event.target as HTMLInputElement).checked)"
+        />
+        <span>流式输出思考过程</span>
+        <span class="thinkingToggleHint">
+          开：能看清模型怎么想、哪一窗想偏了，但更慢更费 token；关：直接出结构化结果（抽取本身默认不思考）
+        </span>
+      </label>
+    </section>
+
+    <!-- 思考过程（SSE 流式，Markdown） -->
+    <section v-if="thinkingWindows.length > 0" class="analysisSection thinkingSection">
+      <div class="thinkingHeader" @click="thinkingOpen = !thinkingOpen">
+        <span class="thinkingTitle">
+          {{ thinkingOpen ? "▾" : "▸" }} 思考过程
+          <span class="thinkingMeta">
+            {{ thinkingWindows.length }} 窗口已响应 · 累计 {{ thinkingTotalChars }} 字符
+            <span v-if="thinkingTruncatedCount > 0">· 折叠 {{ thinkingTruncatedCount }} 次</span>
+          </span>
+        </span>
+        <span v-if="liveThinking.length > 0" class="thinkingLive">
+          <span class="liveDot" />{{ liveThinking.length }} 个窗口正在生成
+        </span>
+      </div>
+      <div v-if="thinkingOpen" class="thinkingBody">
+        <div ref="thinkingBoxRef" class="thinkingScroll" @scroll="onThinkingScroll">
+          <div v-for="w in thinkingWindows" :key="w.chunkId" class="thinkingItem">
+            <div class="thinkingItemHead">
+              <span class="thinkingChunkId">{{ w.chunkId }}</span>
+              <span class="thinkingRange">{{ w.chapterRange }}</span>
+              <span
+                class="thinkingStatus"
+                :class="w.status === 'failed' ? 'bad' : w.status === 'done' ? 'ok' : 'live'"
+              >
+                {{
+                  w.status === "streaming"
+                    ? "生成中"
+                    : w.status === "done"
+                      ? "完成"
+                      : `失败 · ${w.reason || "未知原因"}`
+                }}
+              </span>
+              <span class="thinkingNote">{{ w.note }}</span>
+              <span v-if="w.status !== 'streaming'" class="thinkingChars">
+                {{ w.chars }} 字符
+              </span>
+            </div>
+            <div v-if="w.text" class="thinkingText">
+              <AiMarkdown :source="w.text" />
+            </div>
+            <div v-else class="thinkingEmpty">（该窗口正文已折叠，只保留状态）</div>
+          </div>
+        </div>
+        <div class="thinkingFoot">
+          思考过程只是观察通道，不参与归并与指标计算；开启「流式输出思考过程」时模型会先推理再出 JSON，
+          若推理把输出预算吃光，程序会自动关闭思考重试，失败会重试并在必要时把窗口切半。
+        </div>
       </div>
     </section>
 
@@ -781,5 +875,140 @@ async function exportReport() {
   border-radius: 4px;
   padding: 4px 8px;
   font-size: 12px;
+}
+
+/* ------------------------------------------------ 思考过程 */
+.thinkingToggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  cursor: pointer;
+  flex-wrap: wrap;
+}
+.thinkingToggle.disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.thinkingToggleHint {
+  opacity: 0.55;
+  font-size: 11px;
+}
+.thinkingSection {
+  gap: 6px;
+}
+.thinkingHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  flex-wrap: wrap;
+}
+.thinkingTitle {
+  font-weight: 600;
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+.thinkingMeta {
+  font-weight: 400;
+  opacity: 0.6;
+  font-size: 11px;
+}
+.thinkingLive {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #2f7d4f;
+}
+.liveDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2f7d4f;
+  animation: thinkingPulse 1.1s ease-in-out infinite;
+}
+@keyframes thinkingPulse {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 1; }
+}
+.thinkingBody {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.thinkingScroll {
+  max-height: 34vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 4px;
+}
+.thinkingItem {
+  border: 1px solid rgba(128, 128, 128, 0.22);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.thinkingItemHead {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.thinkingChunkId {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  opacity: 0.8;
+}
+.thinkingRange {
+  font-weight: 600;
+}
+.thinkingStatus {
+  border-radius: 3px;
+  padding: 0 5px;
+  background: rgba(128, 128, 128, 0.18);
+}
+.thinkingStatus.ok {
+  color: #2f7d4f;
+  background: rgba(47, 125, 79, 0.18);
+}
+.thinkingStatus.bad {
+  color: #b3413c;
+  background: rgba(179, 65, 60, 0.18);
+}
+.thinkingStatus.live {
+  color: #2f7d4f;
+  background: rgba(47, 125, 79, 0.12);
+}
+.thinkingNote,
+.thinkingChars {
+  opacity: 0.6;
+}
+.thinkingChars {
+  margin-left: auto;
+}
+.thinkingText {
+  font-size: 12px;
+  line-height: 1.6;
+  opacity: 0.9;
+  word-break: break-word;
+}
+.thinkingEmpty {
+  font-size: 11px;
+  opacity: 0.5;
+}
+.thinkingFoot {
+  font-size: 11px;
+  opacity: 0.55;
+  line-height: 1.5;
 }
 </style>

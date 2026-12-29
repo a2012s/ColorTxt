@@ -35,6 +35,115 @@ export function useNovelAnalysis(opts: {
   const fromChapter = ref(1);
   const count = ref(10);
 
+  // ------------------------------------------------ 思考过程（SSE 流式）
+  /** 是否让模型先思考并把过程显示出来；关掉更快更省 token，开着能看清模型在想什么 / 想偏了没有 */
+  const showThinking = ref(readThinkingPref());
+  /** 每个窗口只留尾部文本，53 个窗口全留会把 DOM 撑爆 */
+  const THINKING_KEEP_CHARS = 6000;
+  /** 已完成窗口最多留几条（其余折叠成计数） */
+  const THINKING_KEEP_DONE = 6;
+
+  const thinkingWindows = ref<
+    Array<{
+      chunkId: string;
+      chapterRange: string;
+      text: string;
+      status: "streaming" | "done" | "failed";
+      note: string;
+      reason: string;
+      chars: number;
+      updatedAt: number;
+    }>
+  >([]);
+  const thinkingTotalChars = ref(0);
+  const thinkingTruncatedCount = ref(0);
+
+  function readThinkingPref(): boolean {
+    try {
+      return localStorage.getItem("colortxt.analysis.showThinking") !== "0";
+    } catch {
+      return true;
+    }
+  }
+
+  function setShowThinking(next: boolean) {
+    showThinking.value = next;
+    try {
+      localStorage.setItem("colortxt.analysis.showThinking", next ? "1" : "0");
+    } catch {
+      /* 存不下就只管本次 */
+    }
+  }
+
+  function resetThinking() {
+    thinkingWindows.value = [];
+    thinkingTotalChars.value = 0;
+    thinkingTruncatedCount.value = 0;
+  }
+
+  function applyThinkingEvent(ev: Extract<AnalysisEvent, { type: "thinking" }>) {
+    const list = thinkingWindows.value;
+    let item = list.find((w) => w.chunkId === ev.chunkId);
+    if (ev.phase === "start") {
+      if (!item) {
+        item = {
+          chunkId: ev.chunkId,
+          chapterRange: ev.chapterRange,
+          text: "",
+          status: "streaming",
+          note: "",
+          reason: "",
+          chars: 0,
+          updatedAt: Date.now(),
+        };
+        list.push(item);
+      }
+      item.status = "streaming";
+      item.note = ev.note ?? item.note;
+      item.reason = "";
+      item.updatedAt = Date.now();
+    } else if (ev.phase === "delta") {
+      if (!item) {
+        item = {
+          chunkId: ev.chunkId,
+          chapterRange: ev.chapterRange,
+          text: "",
+          status: "streaming",
+          note: "",
+          reason: "",
+          chars: 0,
+          updatedAt: Date.now(),
+        };
+        list.push(item);
+      }
+      item.text += ev.delta ?? "";
+      thinkingTotalChars.value += (ev.delta ?? "").length;
+      if (item.text.length > THINKING_KEEP_CHARS) {
+        item.text = `…（前文已折叠）…\n${item.text.slice(-THINKING_KEEP_CHARS)}`;
+        item.updatedAt = Date.now();
+        thinkingTruncatedCount.value++;
+      }
+      item.updatedAt = Date.now();
+    } else {
+      if (!item) return;
+      item.status = ev.ok ? "done" : "failed";
+      item.reason = ev.reason ?? "";
+      item.chars = ev.chars ?? item.text.length;
+      item.note = item.note || `第 ${ev.attempt ?? 1} 次尝试`;
+      item.updatedAt = Date.now();
+      // 只留最近几条已完成窗口，其余丢正文保留状态，避免长跑后列表无限增长
+      const finished = list.filter((w) => w.status !== "streaming");
+      if (finished.length > THINKING_KEEP_DONE) {
+        const drop = finished
+          .sort((a, b) => a.updatedAt - b.updatedAt)
+          .slice(0, finished.length - THINKING_KEEP_DONE);
+        for (const d of drop) d.text = "";
+      }
+    }
+    // 触发响应式（数组元素原地改，vue 能追踪对象属性；这里保险起见重排一次）
+    thinkingWindows.value = [...list].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
   const requestIdRef = ref(0);
   let offAnalysisEvent: (() => void) | undefined;
 
@@ -104,6 +213,7 @@ export function useNovelAnalysis(opts: {
     status.value = "running";
     errorMessage.value = "";
     progress.value = { stage: "CHUNKED", done: 0, total: 0, failed: 0 };
+    resetThinking();
     const resp = await window.colorTxt.analysis.start({
       requestId,
       bookHash: bookHash.value,
@@ -114,6 +224,7 @@ export function useNovelAnalysis(opts: {
       from: fromChapter.value,
       count: toChapter.value - fromChapter.value + 1,
       chapters,
+      showThinking: showThinking.value,
     });
     if (!resp.ok) {
       status.value = "error";
@@ -203,7 +314,9 @@ export function useNovelAnalysis(opts: {
     offAnalysisEvent = window.colorTxt.analysis.onEvent((payload) => {
       if (payload.requestId !== requestIdRef.value) return;
       const ev = payload as AnalysisEvent;
-      if (ev.type === "progress") {
+      if (ev.type === "thinking") {
+        applyThinkingEvent(ev);
+      } else if (ev.type === "progress") {
         progress.value = {
           stage: ev.stage,
           done: ev.chunksDone,
@@ -246,6 +359,11 @@ export function useNovelAnalysis(opts: {
     rangeLabel,
     chatMessages,
     chatStreaming,
+    showThinking,
+    setShowThinking,
+    thinkingWindows,
+    thinkingTotalChars,
+    thinkingTruncatedCount,
     start,
     abort,
     loadRun,

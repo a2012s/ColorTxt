@@ -154,6 +154,16 @@ function applyDeepThinkingToExtraBody(
   }
 }
 
+/** 按接口地址给出「开 / 关思考」的请求参数（拆文抽取等结构化任务用关闭，省预算且更稳）。 */
+export function resolveDeepThinkingExtraBody(
+  baseUrl: string,
+  enabled: boolean,
+): Record<string, unknown> {
+  const extraBody: Record<string, unknown> = {};
+  applyDeepThinkingToExtraBody(extraBody, baseUrl, enabled);
+  return extraBody;
+}
+
 /** `deepThinking` 时用更高温度；按接口地址注入各厂商思考开关 */
 export function resolveAgentDeepThinkingParams(opts: {
   deepThinking: boolean;

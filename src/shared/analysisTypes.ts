@@ -285,6 +285,19 @@ export type AnalysisEvent =
       chunksTotal: number;
       chunksFailed: number;
     }
+  | {
+      /** 抽取时的思考 / 生成过程（流式；渲染层按窗口聚合后用 Markdown 展示） */
+      type: "thinking";
+      chunkId: string;
+      chapterRange: string;
+      phase: "start" | "delta" | "end";
+      attempt?: number;
+      note?: string;
+      delta?: string;
+      ok?: boolean;
+      reason?: string;
+      chars?: number;
+    }
   | { type: "done"; run: AnalysisRun }
   | { type: "error"; code: string; message: string }
   | { type: "aborted" };
@@ -297,6 +310,8 @@ export interface AnalysisStartPayload {
   from: number;
   count: number;
   chapters: AnalysisChapterInput[];
+  /** 是否让模型先思考并把过程流式显示（默认关：结构化抽取关思考更快更稳，开着也更费 token） */
+  showThinking?: boolean;
 }
 
 export interface AnalysisChatPayload {
