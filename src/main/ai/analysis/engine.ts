@@ -11,7 +11,7 @@ import type {
   AnalysisRunResult,
 } from "@shared/analysisTypes";
 import { ExtractionError, extractWindow } from "./extract";
-import type { ExtractThinkingEvent } from "./extract";
+import type { ExtractThinkingEvent, JsonCaller } from "./extract";
 import { buildChunks, coverRatio, layoutChapters, DEFAULT_ANALYSIS_CHUNKING } from "./chunker";
 import { mergeExtractions } from "./merge";
 import { computePacing } from "./metrics";
@@ -41,6 +41,10 @@ export interface AnalysisEngineOptions {
   signal?: AbortSignal;
   /** 抽取时是否让模型先思考（思考过程经 thinking 事件实时推给面板；默认关，省预算更稳） */
   showThinking?: boolean;
+  /** 测试注入点：给窗口抽取换掉真实模型调用 */
+  callJson?: JsonCaller;
+  /** 测试注入点：换掉落盘（默认写 sqlite） */
+  saveRun?: (run: AnalysisRun, chapters: AnalysisChapterInput[]) => void;
   onEvent: (ev: AnalysisEvent) => void;
 }
 
@@ -51,7 +55,8 @@ function chapterRangeLabel(indices: number[]): string {
 }
 
 export async function runAnalysis(opts: AnalysisEngineOptions): Promise<AnalysisRun> {
-  const { bookHash, filePath, fileName, fromChapter, count, chapters, chat, signal, onEvent, showThinking } = opts;
+  const { bookHash, filePath, fileName, fromChapter, count, chapters, chat, signal, onEvent, showThinking, callJson } = opts;
+  const persistRun = opts.saveRun ?? saveAnalysisRun;
 
   if (chapters.length === 0) {
     throw new AnalysisEngineError("ANALYSIS_EMPTY_RANGE", "章节范围内没有正文可拆");
@@ -143,9 +148,10 @@ export async function runAnalysis(opts: AnalysisEngineOptions): Promise<Analysis
   for (let waveStart = 0; waveStart < chunks.length; waveStart += CONCURRENCY) {
     checkAborted();
     const wave = chunks.slice(waveStart, waveStart + CONCURRENCY);
-    const outcomes = await Promise.allSettled(
-      wave.map((chunk) =>
-        extractWindow({
+    // 每个窗口一落定就记账并上报进度：开思考时单窗能跑 20s+，等整波 allSettled 才动会让 UI 像卡死
+    const runOne = async (chunk: (typeof chunks)[number]) => {
+      try {
+        const ex = await extractWindow({
           chat,
           fileName,
           chapterRange: chapterRangeLabel(chunk.chapterIndices),
@@ -153,37 +159,32 @@ export async function runAnalysis(opts: AnalysisEngineOptions): Promise<Analysis
           chapterIndices: chunk.chapterIndices,
           signal,
           showThinking: showThinking === true,
+          callJson,
           onThinking: createThinkingSink(chunk.chunkId, chapterRangeLabel(chunk.chapterIndices)),
-        }),
-      ),
-    );
-    outcomes.forEach((outcome, i) => {
-      const chunk = wave[i]!;
-      if (outcome.status === "fulfilled") {
-        results.set(chunk.chunkId, outcome.value);
+        });
+        results.set(chunk.chunkId, ex);
         coverage.chunksSucceeded++;
-        const ex = outcome.value;
         if (ex.beats.length === 0 && ex.highlights.length === 0 && ex.characters.length === 0 && ex.relations.length === 0) {
           coverageWarnings.push(`${chunk.chunkId} 无有效抽取（模型未识别到结构）`);
         }
-      } else {
+      } catch (err) {
         coverage.chunksFailed++;
         failedChunks.push(chunk.chunkId);
-        const err = outcome.reason;
         coverageWarnings.push(
           `${chunk.chunkId} 抽取失败：${err instanceof ExtractionError ? err.code : "LLM_ERROR"}${
             err instanceof Error ? `（${err.message.slice(0, 180)}）` : ""
           }`,
         );
       }
-    });
-    emit({
-      type: "progress",
-      stage: "EXTRACTING",
-      chunksDone: coverage.chunksSucceeded + coverage.chunksFailed,
-      chunksTotal: chunks.length,
-      chunksFailed: coverage.chunksFailed,
-    });
+      emit({
+        type: "progress",
+        stage: "EXTRACTING",
+        chunksDone: coverage.chunksSucceeded + coverage.chunksFailed,
+        chunksTotal: chunks.length,
+        chunksFailed: coverage.chunksFailed,
+      });
+    };
+    await Promise.all(wave.map(runOne));
   }
   checkAborted();
 
@@ -251,7 +252,7 @@ export async function runAnalysis(opts: AnalysisEngineOptions): Promise<Analysis
     result,
   };
 
-  saveAnalysisRun(run, chapters);
+  persistRun(run, chapters);
   emit({ type: "done", run });
   return run;
 }

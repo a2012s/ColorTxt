@@ -237,6 +237,8 @@ const emit = defineEmits<{
   jumpToChapter: [chapter: Chapter];
   /** AI 阅读助手内章节按钮：父级可在跳转前自动点亮书钉 */
   jumpToChapterFromAi: [chapter: Chapter];
+  /** 拆文结果点击：带原文锚点精确定位 */
+  jumpToAnalysisSource: [payload: { ch: Chapter; quote: string }];
   jumpToBookmark: [line: number];
   clearFileList: [];
   clearFileListCategory: [categoryFilter: string];
@@ -764,10 +766,10 @@ function onPrimaryTabClick(tab: ReaderSidebarTab) {
   if (!props.panelExpanded) emit("requestExpandPanel");
 }
 
-/** 拆文面板点击节点/节奏行 → 复用 AI 助手的跳章链路（0-based 下标转 Chapter） */
-function onAnalysisJumpToChapter(chapterIdx: number) {
-  const ch = props.chapters[chapterIdx];
-  if (ch) emit("jumpToChapterFromAi", ch);
+/** 拆文面板点击节点/爽点/关系/节奏行 → 带原文锚点精确定位（0-based 下标转 Chapter） */
+function onAnalysisJumpToSource(payload: { chapterIdx: number; quote: string }) {
+  const ch = props.chapters[payload.chapterIdx];
+  if (ch) emit("jumpToAnalysisSource", { ch, quote: payload.quote ?? "" });
 }
 
 function bindChapterListRef(value: any) {
@@ -1356,7 +1358,7 @@ defineExpose({
           :active-chapter-idx="activeChapterIdx"
           :reader-main-ref="readerMainRef ?? null"
           :panel-visible="activeTab === 'analysis'"
-          @jump-to-chapter="onAnalysisJumpToChapter"
+          @jump-to-source="onAnalysisJumpToSource"
         />
       </div>
       <div v-show="activeTab === 'character'" class="sidebarAiHost">

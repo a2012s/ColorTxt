@@ -5013,6 +5013,7 @@ defineExpose({
   scrollChapterTitleToRulerFocus,
   jumpToSearchMatchCentered: inlineSearch.jumpToSearchMatchCentered,
   jumpToNextInlineSearchMatch: inlineSearch.jumpToNextInlineSearchMatch,
+  revealInlineQueryFromLine: inlineSearch.revealInlineQueryFromLine,
   hasInlineSearchQuery: inlineSearch.hasInlineSearchQuery,
   jumpToBookmarkLine,
   getBookmarkSaveAnchorDisplayLine,

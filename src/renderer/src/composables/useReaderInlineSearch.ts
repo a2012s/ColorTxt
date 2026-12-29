@@ -289,6 +289,40 @@ export function useReaderInlineSearch(deps: {
     return true;
   }
 
+  /**
+   * 拆文/锚点跳转：从指定行起（单行匹配，非正则）定位 query 首次出现处，
+   * 高亮并选中居中；该处之后找不到则全书兜底一次。返回是否命中。
+   */
+  function revealInlineQueryFromLine(query: string, nearLine: number): boolean {
+    const e = deps.editor.value;
+    const m = deps.model.value;
+    if (!e || !m) return false;
+    const q = query.trim();
+    if (!q) return false;
+    inlineSearchCaseSensitive = false;
+    inlineSearchWholeWord = false;
+    inlineSearchUseRegex = false;
+    const start = Math.max(1, Math.floor(nearLine) || 1);
+    let hit = findNextInlineSearchMatchFrom(q, { lineNumber: start, column: 1 });
+    if (!hit) hit = findNextInlineSearchMatchFrom(q, { lineNumber: 1, column: 1 });
+    if (!hit) return false;
+    inlineSearchQuery = q;
+    const target = hit.range;
+    inlineSearchCurrentMatch = {
+      lineNumber: target.startLineNumber,
+      startColumn: target.startColumn,
+      endColumn: target.endColumn,
+    };
+    applyInlineSearchDecorations();
+    jumpToSearchMatchCentered(
+      target.startLineNumber,
+      target.startColumn,
+      target.endColumn,
+      true,
+    );
+    return true;
+  }
+
   function hasInlineSearchQuery(): boolean {
     return inlineSearchQuery.trim().length > 0;
   }
@@ -299,6 +333,7 @@ export function useReaderInlineSearch(deps: {
     clearInlineSearchState,
     jumpToSearchMatchCentered,
     jumpToNextInlineSearchMatch,
+    revealInlineQueryFromLine,
     hasInlineSearchQuery,
   };
 }

@@ -20,8 +20,12 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  (e: "jump-to-chapter", chapterIdx: number): void;
+  (e: "jump-to-source", payload: { chapterIdx: number; quote: string }): void;
 }>();
+
+function jumpToSource(chapterIndex: number, quote = "") {
+  emit("jump-to-source", { chapterIdx: chapterIndex - 1, quote });
+}
 
 const {
   runs,
@@ -40,7 +44,7 @@ const {
   setShowThinking,
   thinkingWindows,
   thinkingTotalChars,
-  thinkingTruncatedCount,
+  thinkingFoldedChars,
   start,
   abort,
   loadRun,
@@ -159,10 +163,6 @@ function beatLabel(t: string): string {
 }
 function highlightLabel(t: string): string {
   return HIGHLIGHT_LABELS[t] ?? t;
-}
-
-function jumpToChapter(chapterIndex: number) {
-  emit("jump-to-chapter", chapterIndex - 1);
 }
 
 async function sendQuestion() {
@@ -284,7 +284,7 @@ async function exportReport() {
           {{ thinkingOpen ? "▾" : "▸" }} 思考过程
           <span class="thinkingMeta">
             {{ thinkingWindows.length }} 窗口已响应 · 累计 {{ thinkingTotalChars }} 字符
-            <span v-if="thinkingTruncatedCount > 0">· 折叠 {{ thinkingTruncatedCount }} 次</span>
+            <span v-if="thinkingFoldedChars > 0">· 折叠 {{ thinkingFoldedChars }} 字符</span>
           </span>
         </span>
         <span v-if="liveThinking.length > 0" class="thinkingLive">
@@ -311,13 +311,15 @@ async function exportReport() {
               </span>
               <span class="thinkingNote">{{ w.note }}</span>
               <span v-if="w.status !== 'streaming'" class="thinkingChars">
-                {{ w.chars }} 字符
+                {{ w.chars }} 字符<span v-if="w.foldedChars > 0"> · 折叠 {{ w.foldedChars }}</span>
               </span>
             </div>
             <div v-if="w.text" class="thinkingText">
               <AiMarkdown :source="w.text" />
             </div>
-            <div v-else class="thinkingEmpty">（该窗口正文已折叠，只保留状态）</div>
+            <div v-else class="thinkingEmpty">
+              {{ w.status === "streaming" ? "等待模型输出…" : "（正文已折叠，只保留状态）" }}
+            </div>
           </div>
         </div>
         <div class="thinkingFoot">
@@ -373,7 +375,7 @@ async function exportReport() {
             v-for="b in result.beats"
             :key="b.beatId"
             class="beatItem"
-            @click="jumpToChapter(b.chapterIndex)"
+            @click="jumpToSource(b.chapterIndex, b.evidenceQuote)"
           >
             <div class="beatTop">
               <span class="beatChapter">第{{ b.chapterIndex }}章</span>
@@ -395,7 +397,7 @@ async function exportReport() {
       <div v-else-if="activeResultTab === 'highlights'" class="tabBody">
         <div v-if="result.highlights.length === 0" class="empty">该范围未识别到可定位的爽点。</div>
         <div v-else class="beatList">
-          <div v-for="h in result.highlights" :key="h.highlightId" class="beatItem" @click="jumpToChapter(h.chapterIndex)">
+          <div v-for="h in result.highlights" :key="h.highlightId" class="beatItem" @click="jumpToSource(h.chapterIndex, h.quote)">
             <div class="beatTop">
               <span class="beatChapter">第{{ h.chapterIndex }}章</span>
               <span class="beatType">{{ highlightLabel(h.type) }}</span>
@@ -414,7 +416,7 @@ async function exportReport() {
             <tr><th>人物</th><th>角色</th><th>首现</th><th>末现</th><th>重要度</th><th>目标</th></tr>
           </thead>
           <tbody>
-            <tr v-for="c in result.characters" :key="c.characterId">
+            <tr v-for="c in result.characters" :key="c.characterId" class="clickable" @click="jumpToSource(c.firstChapter)">
               <td>{{ c.name }}<span v-if="c.aliases.length" class="sub">（{{ c.aliases.join("、") }}）</span></td>
               <td>{{ ROLE_LABELS[c.role] ?? c.role }}</td>
               <td>{{ c.firstChapter }}</td>
@@ -431,7 +433,12 @@ async function exportReport() {
       <div v-else-if="activeResultTab === 'relations'" class="tabBody">
         <div v-if="result.relations.length === 0" class="empty">该范围未识别到人物关系。</div>
         <div v-else class="beatList">
-          <div v-for="r in result.relations" :key="r.relationId" class="beatItem">
+          <div
+            v-for="r in result.relations"
+            :key="r.relationId"
+            class="beatItem"
+            @click="jumpToSource(r.startChapter, r.evidenceQuote ?? '')"
+          >
             <div class="beatTop">
               <template v-for="c in result.characters" :key="c.characterId">
                 <span v-if="c.characterId === r.fromId" class="beatChapter">{{ c.name }}</span>
@@ -463,7 +470,7 @@ async function exportReport() {
             <tr><th>章</th><th>字数</th><th>节拍</th><th>爽点</th><th>冲突</th><th>密度</th><th>对话</th><th>钩子</th><th>风险</th></tr>
           </thead>
           <tbody>
-            <tr v-for="p in result.pacing.points" :key="p.chapterIndex" @click="jumpToChapter(p.chapterIndex)" class="clickable">
+            <tr v-for="p in result.pacing.points" :key="p.chapterIndex" @click="jumpToSource(p.chapterIndex)" class="clickable">
               <td>{{ p.chapterIndex }}{{ p.carried ? "*" : "" }}</td>
               <td>{{ p.charCount }}</td>
               <td>{{ p.beatCount }}</td>
@@ -551,6 +558,8 @@ async function exportReport() {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  /* 面板本身是滚动容器：区块不许被压缩，否则文字会挤出来跟下一块重叠 */
+  flex: 0 0 auto;
 }
 .analysisSectionTitle {
   font-weight: 600;

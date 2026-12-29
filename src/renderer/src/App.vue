@@ -2833,6 +2833,17 @@ function jumpToChapterFromAiAssistant(ch: Chapter) {
   });
 }
 
+/** 拆文结果点击：先跳到章，再用原文锚点精确定位并选中高亮（找不到则停在章首） */
+function jumpToAnalysisSource(payload: { ch: Chapter; quote: string }) {
+  guardReaderNavigation(() => {
+    jumpToChapter(payload.ch);
+    const q = (payload.quote ?? "").split(/\r?\n/)[0]?.trim().slice(0, 60) ?? "";
+    if (q) {
+      readerRef.value?.revealInlineQueryFromLine?.(q, payload.ch.lineNumber);
+    }
+  });
+}
+
 const readerUi = useAppReaderUiPrefs({
   readerRef,
   readerFontSize,
@@ -4032,6 +4043,7 @@ useAppShellThemeWatch({
           @open-file="openFileFromSidebar"
           @jump-to-chapter="onJumpToChapterFromSidebar"
           @jump-to-chapter-from-ai="jumpToChapterFromAiAssistant"
+          @jump-to-analysis-source="jumpToAnalysisSource"
           v-model:wordcloud-font-family="wordcloudFontFamily"
           v-model:wordcloud-angle-mode="wordcloudAngleMode"
           v-model:wordcloud-palette-id="wordcloudPaletteId"

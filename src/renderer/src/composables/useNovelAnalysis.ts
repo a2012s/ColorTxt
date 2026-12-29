@@ -42,6 +42,8 @@ export function useNovelAnalysis(opts: {
   const THINKING_KEEP_CHARS = 6000;
   /** 已完成窗口最多留几条（其余折叠成计数） */
   const THINKING_KEEP_DONE = 6;
+  /** 折叠标记只加一次，避免每轮 trim 都插一遍前缀 */
+  const FOLD_MARK = "…（前文已折叠）…";
 
   const thinkingWindows = ref<
     Array<{
@@ -52,11 +54,14 @@ export function useNovelAnalysis(opts: {
       note: string;
       reason: string;
       chars: number;
+      /** 本窗口被折叠掉的字符数（只留尾部，避免 DOM 无限增长） */
+      foldedChars: number;
       updatedAt: number;
     }>
   >([]);
   const thinkingTotalChars = ref(0);
-  const thinkingTruncatedCount = ref(0);
+  /** 累计折叠掉的字符数（不是折叠次数） */
+  const thinkingFoldedChars = ref(0);
 
   function readThinkingPref(): boolean {
     try {
@@ -78,7 +83,36 @@ export function useNovelAnalysis(opts: {
   function resetThinking() {
     thinkingWindows.value = [];
     thinkingTotalChars.value = 0;
-    thinkingTruncatedCount.value = 0;
+    thinkingFoldedChars.value = 0;
+  }
+
+  function makeThinkingItem(ev: Extract<AnalysisEvent, { type: "thinking" }>) {
+    return {
+      chunkId: ev.chunkId,
+      chapterRange: ev.chapterRange,
+      text: "",
+      status: "streaming" as const,
+      note: "",
+      reason: "",
+      chars: 0,
+      foldedChars: 0,
+      updatedAt: Date.now(),
+    };
+  }
+
+  /** 只留尾部文本：折叠标记只加一次，并把被丢掉的字符数记下来给 UI 显示 */
+  function trimThinkingText(item: { text: string; foldedChars: number }) {
+    if (item.text.length <= THINKING_KEEP_CHARS) return 0;
+    let tail = item.text.slice(-THINKING_KEEP_CHARS);
+    // 上一轮留下的标记可能正好落在尾部开头，先剥掉再重新加，避免标记叠加
+    while (tail.startsWith(FOLD_MARK)) {
+      tail = tail.slice(FOLD_MARK.length).replace(/^\n/, "");
+    }
+    const dropped = item.text.length - tail.length;
+    item.text = `${FOLD_MARK}\n${tail}`;
+    item.foldedChars += dropped;
+    thinkingFoldedChars.value += dropped;
+    return dropped;
   }
 
   function applyThinkingEvent(ev: Extract<AnalysisEvent, { type: "thinking" }>) {
@@ -86,16 +120,7 @@ export function useNovelAnalysis(opts: {
     let item = list.find((w) => w.chunkId === ev.chunkId);
     if (ev.phase === "start") {
       if (!item) {
-        item = {
-          chunkId: ev.chunkId,
-          chapterRange: ev.chapterRange,
-          text: "",
-          status: "streaming",
-          note: "",
-          reason: "",
-          chars: 0,
-          updatedAt: Date.now(),
-        };
+        item = makeThinkingItem(ev);
         list.push(item);
       }
       item.status = "streaming";
@@ -104,25 +129,12 @@ export function useNovelAnalysis(opts: {
       item.updatedAt = Date.now();
     } else if (ev.phase === "delta") {
       if (!item) {
-        item = {
-          chunkId: ev.chunkId,
-          chapterRange: ev.chapterRange,
-          text: "",
-          status: "streaming",
-          note: "",
-          reason: "",
-          chars: 0,
-          updatedAt: Date.now(),
-        };
+        item = makeThinkingItem(ev);
         list.push(item);
       }
       item.text += ev.delta ?? "";
       thinkingTotalChars.value += (ev.delta ?? "").length;
-      if (item.text.length > THINKING_KEEP_CHARS) {
-        item.text = `…（前文已折叠）…\n${item.text.slice(-THINKING_KEEP_CHARS)}`;
-        item.updatedAt = Date.now();
-        thinkingTruncatedCount.value++;
-      }
+      trimThinkingText(item);
       item.updatedAt = Date.now();
     } else {
       if (!item) return;
@@ -137,7 +149,10 @@ export function useNovelAnalysis(opts: {
         const drop = finished
           .sort((a, b) => a.updatedAt - b.updatedAt)
           .slice(0, finished.length - THINKING_KEEP_DONE);
-        for (const d of drop) d.text = "";
+        for (const d of drop) {
+          if (d.text) d.foldedChars += d.text.length;
+          d.text = "";
+        }
       }
     }
     // 触发响应式（数组元素原地改，vue 能追踪对象属性；这里保险起见重排一次）
@@ -363,7 +378,7 @@ export function useNovelAnalysis(opts: {
     setShowThinking,
     thinkingWindows,
     thinkingTotalChars,
-    thinkingTruncatedCount,
+    thinkingFoldedChars,
     start,
     abort,
     loadRun,
