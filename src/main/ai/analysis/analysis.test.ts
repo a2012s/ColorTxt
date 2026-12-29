@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 
+import { buildAnalysisReportMarkdown } from "./report.ts";
 import { buildChunks, coverRatio, layoutChapters, DEFAULT_ANALYSIS_CHUNKING } from "./chunker.ts";
 import { coerceWindowExtraction, extractJsonBlock, voteGenre } from "./extract.ts";
 import { mergeExtractions } from "./merge.ts";
@@ -393,5 +394,178 @@ describe("computePacing 节奏指标", () => {
     expect(pacing.derived.drop_risk_version).toBe("1.0");
     // 第 3 章有爽点，对话占比按引号计算
     expect(pacing.points[2]!.highlightCount).toBe(1);
+  });
+});
+
+// ------------------------------------------------------------------ report
+describe("buildAnalysisReportMarkdown 报告导出", () => {
+  it("包含八大节与关键指标", () => {
+    const run = {
+      runId: "a_test",
+      bookHash: "h",
+      filePath: "/tmp/x.txt",
+      fileName: "残符.txt",
+      fromChapter: 1,
+      toChapter: 3,
+      totalChars: 100,
+      model: "test-model",
+      status: "done" as const,
+      createdAt: "2026-01-01T00:00:00Z",
+      result: {
+        schemaVersion: "1.0.0",
+        generatedAt: "2026-01-01T00:00:00Z",
+        bookHash: "h",
+        fileName: "残符.txt",
+        fromChapter: 1,
+        toChapter: 3,
+        totalChars: 100,
+        analysisParams: {
+          windowChars: 6000,
+          overlapChars: 800,
+          llmModel: "test-model",
+          temperature: 0.2,
+          maxConcurrency: 4,
+          dropRiskVersion: "1.0",
+        },
+        coverage: {
+          chunksTotal: 1,
+          chunksSucceeded: 1,
+          chunksFailed: 0,
+          charCoverage: 1,
+          warnings: [],
+        },
+        beats: [
+          {
+            beatId: "b00001",
+            chunkId: "c0001",
+            chapterIndex: 1,
+            charStart: 0,
+            charEnd: 50,
+            beatType: "hook_open",
+            narrativeStage: "opening",
+            summary: "主角出场",
+            conflictIntensity: 2,
+            stakes: "未知",
+            participants: ["林越"],
+            hookStrength: 3,
+            relatedBeatId: null,
+            confidence: 0.8,
+            evidenceQuote: "林越蹲在城隍庙的檐下，盯着手里的半块残符。",
+            evidenceVerified: true,
+          },
+        ],
+        highlights: [
+          {
+            highlightId: "h00001",
+            chapterIndex: 3,
+            charOffset: 80,
+            type: "crowd_shock",
+            intensity: 4,
+            target: "众人",
+            setupBeatId: null,
+            buildupChars: 0,
+            quote: "一招破敌，众人皆为之一震。",
+            confidence: 0.9,
+          },
+        ],
+        characters: [
+          {
+            characterId: "ch_001",
+            name: "林越",
+            aliases: [],
+            role: "protagonist",
+            firstChapter: 1,
+            lastChapter: 3,
+            appearanceWindows: 3,
+            importance: 1,
+            traits: ["坚韧"],
+            goal: "查出真相",
+          },
+        ],
+        relations: [
+          {
+            relationId: "r0001",
+            fromId: "ch_001",
+            toId: "ch_002",
+            type: "enemy",
+            polarity: -1,
+            intensity: 3,
+            startChapter: 2,
+            endChapter: 3,
+            change: "establish",
+            evidenceQuote: "看见仇人王彪正坐在堂中。",
+          },
+        ],
+        pacing: {
+          unit: "chapter" as const,
+          points: [
+            {
+              chapterIndex: 1,
+              charCount: 50,
+              beatCount: 1,
+              highlightCount: 0,
+              conflictIntensity: 2,
+              highlightDensity: 0,
+              dialogueRatio: 0.1,
+              hookStrength: 3,
+              sceneCount: null,
+              dropRisk: 2.5,
+              carried: false,
+            },
+          ],
+          volumeSummary: [],
+          flags: ["开篇偏弱：第1章"],
+          derived: {
+            opening_score: 0.42,
+            avg_drop_risk: 2.5,
+            peak_chapters: [1],
+            risky_chapters: [],
+            drop_risk_version: "1.0",
+          },
+        },
+        genre: { primary: "武侠", secondary: [], confidence: 0.5 },
+        mergeStats: {
+          beatsVerified: 1,
+          beatsUnverified: 0,
+          anchorDuplicates: 0,
+          droppedDuplicates: 0,
+          droppedQuotes: 0,
+          normalizedQuotes: 0,
+          relationQuotesDropped: 0,
+        },
+        warnings: [],
+      },
+    };
+    const md = buildAnalysisReportMarkdown(run as never);
+    expect(md).toContain("# 《残符.txt》拆文报告");
+    expect(md).toContain("## 一、核心结论");
+    expect(md).toContain("开篇分：**0.42**");
+    expect(md).toContain("## 三、章节节奏表");
+    expect(md).toContain("## 四、爽点 TOP 10");
+    expect(md).toContain("「一招破敌，众人皆为之一震。」");
+    expect(md).toContain("## 五、主要人物");
+    expect(md).toContain("## 六、人物关系");
+    expect(md).toContain("林越 → ch_002");
+    expect(md).toContain("## 七、情节节点清单");
+    expect(md).toContain("已验证「林越蹲在城隍庙的檐下");
+    expect(md).toContain("## 八、数据质量");
+    expect(md).toContain("武侠");
+  });
+
+  it("未完成运行返回占位报告", () => {
+    const md = buildAnalysisReportMarkdown({
+      runId: "x",
+      bookHash: "h",
+      filePath: "/tmp/x",
+      fileName: "x.txt",
+      fromChapter: 1,
+      toChapter: 1,
+      totalChars: 0,
+      model: "m",
+      status: "failed",
+      createdAt: "",
+      result: null,
+    });
+    expect(md).toContain("尚未完成");
   });
 });

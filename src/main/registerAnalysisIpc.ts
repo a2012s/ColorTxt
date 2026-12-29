@@ -10,6 +10,7 @@ import type {
 } from "@shared/analysisTypes";
 import { startAnalysisChat } from "./ai/analysis/analysisChat";
 import { runAnalysis } from "./ai/analysis/engine";
+import { buildAnalysisReportMarkdown } from "./ai/analysis/report";
 import {
   ensureAnalysisTables,
   getAnalysisRun,
@@ -132,6 +133,22 @@ export function registerAnalysisIpcHandlers(): void {
       return null;
     }
   });
+
+  ipcMain.handle(
+    "analysis:report-markdown",
+    (_evt, payloadRaw: unknown): Promise<{ ok: true; markdown: string } | { ok: false; error: string }> => {
+      if (!isRecord(payloadRaw)) return Promise.resolve({ ok: false, error: "无效参数" });
+      const runId = payloadRaw.runId;
+      if (typeof runId !== "string") return Promise.resolve({ ok: false, error: "无效 runId" });
+      const run = getAnalysisRun(runId);
+      if (!run) return Promise.resolve({ ok: false, error: "拆文记录不存在" });
+      try {
+        return Promise.resolve({ ok: true, markdown: buildAnalysisReportMarkdown(run) });
+      } catch (e) {
+        return Promise.resolve({ ok: false, error: errMessage(e) });
+      }
+    },
+  );
 
   ipcMain.handle(
     "analysis:chat:start",

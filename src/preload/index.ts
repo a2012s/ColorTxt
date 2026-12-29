@@ -1636,6 +1636,10 @@ const api = {
       >,
     result: (runId: string) =>
       ipcRenderer.invoke("analysis:result", runId) as Promise<AnalysisRun | null>,
+    reportMarkdown: (runId: string) =>
+      ipcRenderer.invoke("analysis:report-markdown", { runId }) as Promise<
+        { ok: true; markdown: string } | { ok: false; error: string }
+      >,
     chatStart: (payload: AnalysisChatPayload) =>
       ipcRenderer.invoke("analysis:chat:start", payload) as Promise<
         { ok: true } | { ok: false; error: string }

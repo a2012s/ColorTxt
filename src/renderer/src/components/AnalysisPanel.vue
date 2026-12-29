@@ -6,6 +6,7 @@ import { computed, nextTick, ref, toRef } from "vue";
 import type { Chapter } from "../chapter";
 import type ReaderMain from "../components/ReaderMain.vue";
 import { useNovelAnalysis } from "../composables/useNovelAnalysis";
+import { appToast } from "../services/appToast";
 import type { AnalysisRunResult } from "@shared/analysisTypes";
 
 const props = defineProps<{
@@ -141,6 +142,35 @@ async function sendQuestion() {
     chatListRef.value?.scrollTo({ top: chatListRef.value.scrollHeight });
   });
 }
+
+async function exportReport() {
+  const run = currentRun.value;
+  if (!run || !run.result) return;
+  try {
+    const resp = await window.colorTxt.analysis.reportMarkdown(run.runId);
+    if (!resp.ok) {
+      appToast(resp.error, { kind: "danger" });
+      return;
+    }
+    const baseName = run.fileName.replace(/\.[^.]+$/, "");
+    const defaultPath = `${baseName}_拆文报告_第${run.fromChapter}-${run.toChapter}章.md`;
+    const saved = await window.colorTxt.showSaveDialog({
+      title: "导出拆文报告",
+      defaultPath,
+      filters: [{ name: "Markdown", extensions: ["md"] }],
+      properties: ["showOverwriteConfirmation"],
+    });
+    if (saved.canceled || !saved.filePath) return;
+    const w = await window.colorTxt.writeTextFile(saved.filePath, resp.markdown, "utf-8");
+    if (w.ok) {
+      appToast(`报告已导出：${saved.filePath}`, { kind: "success" });
+    } else {
+      appToast(`写入失败：${w.message}`, { kind: "danger" });
+    }
+  } catch (e) {
+    appToast(`导出失败：${e instanceof Error ? e.message : String(e)}`, { kind: "danger" });
+  }
+}
 </script>
 
 <template>
@@ -209,7 +239,10 @@ async function sendQuestion() {
         <span class="resultTitle">
           拆文结果 · 第 {{ result.fromChapter }}~{{ result.toChapter }} 章 · {{ result.totalChars }} 字
         </span>
-        <span class="resultMeta">模型 {{ result.analysisParams.llmModel }}</span>
+        <div class="resultHeaderRight">
+          <span class="resultMeta">模型 {{ result.analysisParams.llmModel }}</span>
+          <button class="tabBtn" @click="void exportReport()">导出报告</button>
+        </div>
       </div>
       <div class="resultMetaRow">
         <span>节拍 {{ result.beats.length }}</span>
@@ -523,6 +556,11 @@ async function sendQuestion() {
   justify-content: space-between;
   gap: 8px;
   align-items: baseline;
+}
+.resultHeaderRight {
+  display: flex;
+  gap: 8px;
+  align-items: center;
 }
 .resultTitle {
   font-weight: 600;
