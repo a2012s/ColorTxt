@@ -1,0 +1,739 @@
+<script setup lang="ts">
+/** 拆文面板：章节范围选择（n ~ n+m）→ 拆文 → 结果（节点/爽点/人物/关系/节奏/质量）→ 接地聊天。
+ * 仅通过 window.colorTxt.analysis / ai  IPC 与主进程交互。 */
+
+import { computed, nextTick, ref, toRef } from "vue";
+import type { Chapter } from "../chapter";
+import type ReaderMain from "../components/ReaderMain.vue";
+import { useNovelAnalysis } from "../composables/useNovelAnalysis";
+import type { AnalysisRunResult } from "@shared/analysisTypes";
+
+const props = defineProps<{
+  sessionFilePath: string | null;
+  physicalReaderPath: string | null;
+  chapters: Chapter[];
+  activeChapterIdx: number;
+  readerMainRef: InstanceType<typeof ReaderMain> | null;
+  panelVisible?: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: "jump-to-chapter", chapterIdx: number): void;
+}>();
+
+const {
+  runs,
+  currentRun,
+  status,
+  progress,
+  errorMessage,
+  fromChapter,
+  count,
+  chapterCount,
+  toChapter,
+  rangeLabel,
+  chatMessages,
+  chatStreaming,
+  start,
+  abort,
+  loadRun,
+  ask,
+} = useNovelAnalysis({
+  sessionFilePath: toRef(props, "sessionFilePath"),
+  physicalReaderPath: toRef(props, "physicalReaderPath"),
+  chapters: toRef(props, "chapters"),
+  activeChapterIdx: toRef(props, "activeChapterIdx"),
+  readerMainRef: toRef(props, "readerMainRef"),
+});
+
+const result = computed<AnalysisRunResult | null>(() => currentRun.value?.result ?? null);
+
+const chapterOptions = computed(() =>
+  props.chapters.map((c, i) => ({
+    value: i + 1,
+    label: `第${i + 1}章 ${c.title || "（无标题）"}`,
+  })),
+);
+
+const canStart =
+  computed(() => chapterCount.value > 0 && status.value !== "running");
+
+const running = computed(() => status.value === "running");
+const progressPct = computed(() =>
+  progress.value.total > 0
+    ? Math.min(100, Math.round((progress.value.done / progress.value.total) * 100))
+    : 0,
+);
+
+type ResultTab = "beats" | "highlights" | "characters" | "relations" | "pacing" | "quality";
+const activeResultTab = ref<ResultTab>("beats");
+
+const chatQuestion = ref("");
+const chatListRef = ref<HTMLElement | null>(null);
+
+const BEAT_LABELS: Record<string, string> = {
+  hook_open: "开篇钩子",
+  goal_set: "目标设定",
+  conflict_escalate: "冲突升级",
+  setback: "受挫",
+  turn: "转折",
+  payoff: "兑现",
+  foreshadow_plant: "伏笔埋设",
+  foreshadow_payoff: "伏笔回收",
+  reveal: "揭露",
+  emotional_low: "情绪低谷",
+  other: "其他",
+};
+const HIGHLIGHT_LABELS: Record<string, string> = {
+  face_slap: "打脸",
+  dominate: "碾压",
+  breakthrough: "突破",
+  fortune: "机遇",
+  reversal: "反转",
+  protect: "护短",
+  reveal_status: "身份揭露",
+  crowd_shock: "众人震惊",
+  romance_high: "感情高光",
+  other: "其他",
+};
+const ROLE_LABELS: Record<string, string> = {
+  protagonist: "主角",
+  antagonist: "反派",
+  ally: "盟友",
+  mentor: "导师",
+  love_interest: "恋情",
+  minor: "次要",
+};
+const RELATION_LABELS: Record<string, string> = {
+  kinship: "血缘",
+  mentor: "师徒",
+  love: "恋爱",
+  ally: "同盟",
+  enemy: "敌对",
+  hierarchy: "上下级",
+  rival: "竞争",
+};
+const CHANGE_LABELS: Record<string, string> = {
+  establish: "建立",
+  deepen: "加深",
+  worsen: "恶化",
+  reverse: "反转",
+  break: "破裂",
+};
+
+function beatLabel(t: string): string {
+  return BEAT_LABELS[t] ?? t;
+}
+function highlightLabel(t: string): string {
+  return HIGHLIGHT_LABELS[t] ?? t;
+}
+
+function jumpToChapter(chapterIndex: number) {
+  emit("jump-to-chapter", chapterIndex - 1);
+}
+
+async function sendQuestion() {
+  const q = chatQuestion.value.trim();
+  if (!q) return;
+  chatQuestion.value = "";
+  await ask(q);
+  nextTick(() => {
+    chatListRef.value?.scrollTo({ top: chatListRef.value.scrollHeight });
+  });
+}
+</script>
+
+<template>
+  <div class="analysisPanel">
+    <!-- 范围与启动 -->
+    <section class="analysisSection">
+      <div class="analysisSectionTitle">拆文范围</div>
+      <div class="rangeRow">
+        <label class="rangeLabel">从</label>
+        <select v-model.number="fromChapter" class="rangeSelect" :disabled="running">
+          <option v-for="opt in chapterOptions" :key="opt.value" :value="opt.value">
+            {{ opt.label }}
+          </option>
+        </select>
+        <label class="rangeLabel">共</label>
+        <input
+          v-model.number="count"
+          type="number"
+          min="1"
+          max="500"
+          class="rangeCount"
+          :disabled="running"
+        />
+        <span class="rangeLabel">章</span>
+      </div>
+      <div class="rangeSummary">
+        {{ rangeLabel }}
+        <span v-if="status !== 'running'" class="rangeHint">（{{ toChapter - fromChapter + 1 }} 章）</span>
+      </div>
+      <div class="actionRow">
+        <button v-if="!running" class="primaryBtn" :disabled="!canStart" @click="void start()">
+          开始拆文
+        </button>
+        <button v-else class="abortBtn" @click="abort()">停止</button>
+        <select
+          v-if="!running && runs.length > 0"
+          class="historySelect"
+          title="历史拆文记录"
+          @change="loadRun(($event.target as HTMLSelectElement).value)"
+        >
+          <option value="">历史记录…</option>
+          <option v-for="r in runs" :key="r.runId" :value="r.runId">
+            {{ r.fromChapter }}~{{ r.toChapter }} 章 · {{ r.createdAt.slice(5, 16) }}
+          </option>
+        </select>
+      </div>
+      <div v-if="running" class="progressBlock">
+        <div class="progressBarWrap">
+          <div class="progressBar" :style="{ width: progressPct + '%' }" />
+        </div>
+        <div class="progressText">
+          {{ progress.stage }} · {{ progress.done }}/{{ progress.total }} 窗口
+          <span v-if="progress.failed > 0" class="progressFailed">（失败 {{ progress.failed }}）</span>
+        </div>
+      </div>
+      <div v-if="status === 'aborted'" class="hintWarn">已停止（已完成窗口的结果保留在本地，可断点重跑）。</div>
+      <div v-if="status === 'error'" class="hintError">{{ errorMessage }}</div>
+      <div v-if="status === 'idle'" class="hint">
+        选择章节范围后开始拆文；需要先在「设置 → AI 阅读助手」配置对话模型与 Key。
+      </div>
+    </section>
+
+    <!-- 结果 -->
+    <section v-if="result" class="analysisSection analysisResult">
+      <div class="resultHeader">
+        <span class="resultTitle">
+          拆文结果 · 第 {{ result.fromChapter }}~{{ result.toChapter }} 章 · {{ result.totalChars }} 字
+        </span>
+        <span class="resultMeta">模型 {{ result.analysisParams.llmModel }}</span>
+      </div>
+      <div class="resultMetaRow">
+        <span>节拍 {{ result.beats.length }}</span>
+        <span>爽点 {{ result.highlights.length }}</span>
+        <span>人物 {{ result.characters.length }}</span>
+        <span>关系 {{ result.relations.length }}</span>
+        <span v-if="result.genre.primary">题材 {{ result.genre.primary }}</span>
+      </div>
+
+      <div class="tabRow">
+        <button
+          v-for="tab in [
+            { id: 'beats', label: '节点清单' },
+            { id: 'highlights', label: '爽点' },
+            { id: 'characters', label: '人物' },
+            { id: 'relations', label: '关系' },
+            { id: 'pacing', label: '节奏' },
+            { id: 'quality', label: '质量' },
+          ]"
+          :key="tab.id"
+          class="tabBtn"
+          :class="{ active: activeResultTab === tab.id }"
+          @click="activeResultTab = tab.id as ResultTab"
+        >
+          {{ tab.label }}
+        </button>
+      </div>
+
+      <!-- 节点清单 -->
+      <div v-if="activeResultTab === 'beats'" class="tabBody">
+        <div v-if="result.beats.length === 0" class="empty">该范围未识别到节拍。</div>
+        <div v-else class="beatList">
+          <div
+            v-for="b in result.beats"
+            :key="b.beatId"
+            class="beatItem"
+            @click="jumpToChapter(b.chapterIndex)"
+          >
+            <div class="beatTop">
+              <span class="beatChapter">第{{ b.chapterIndex }}章</span>
+              <span class="beatType">{{ beatLabel(b.beatType) }}</span>
+              <span class="beatStage">{{ b.narrativeStage }}</span>
+              <span class="beatIntensity">冲突 {{ b.conflictIntensity }}</span>
+              <span class="beatHook" v-if="b.hookStrength > 0">钩子 {{ b.hookStrength }}</span>
+              <span class="beatVerified" :class="{ ok: b.evidenceVerified, bad: !b.evidenceVerified }">
+                {{ b.evidenceVerified ? "锚点已验证" : "锚点未验证" }}
+              </span>
+            </div>
+            <div class="beatSummary">{{ b.summary }}</div>
+            <div v-if="b.evidenceQuote" class="beatQuote">「{{ b.evidenceQuote }}」</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 爽点 -->
+      <div v-else-if="activeResultTab === 'highlights'" class="tabBody">
+        <div v-if="result.highlights.length === 0" class="empty">该范围未识别到可定位的爽点。</div>
+        <div v-else class="beatList">
+          <div v-for="h in result.highlights" :key="h.highlightId" class="beatItem" @click="jumpToChapter(h.chapterIndex)">
+            <div class="beatTop">
+              <span class="beatChapter">第{{ h.chapterIndex }}章</span>
+              <span class="beatType">{{ highlightLabel(h.type) }}</span>
+              <span class="beatIntensity">强度 {{ h.intensity }}</span>
+              <span v-if="h.target" class="beatStage">→ {{ h.target }}</span>
+            </div>
+            <div class="beatQuote">「{{ h.quote }}」</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 人物 -->
+      <div v-else-if="activeResultTab === 'characters'" class="tabBody">
+        <table v-if="result.characters.length > 0" class="dataTable">
+          <thead>
+            <tr><th>人物</th><th>角色</th><th>首现</th><th>末现</th><th>重要度</th><th>目标</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="c in result.characters" :key="c.characterId">
+              <td>{{ c.name }}<span v-if="c.aliases.length" class="sub">（{{ c.aliases.join("、") }}）</span></td>
+              <td>{{ ROLE_LABELS[c.role] ?? c.role }}</td>
+              <td>{{ c.firstChapter }}</td>
+              <td>{{ c.lastChapter }}</td>
+              <td>{{ c.importance.toFixed(2) }}</td>
+              <td class="sub">{{ c.goal ?? "-" }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="empty">该范围未识别到人物。</div>
+      </div>
+
+      <!-- 关系 -->
+      <div v-else-if="activeResultTab === 'relations'" class="tabBody">
+        <div v-if="result.relations.length === 0" class="empty">该范围未识别到人物关系。</div>
+        <div v-else class="beatList">
+          <div v-for="r in result.relations" :key="r.relationId" class="beatItem">
+            <div class="beatTop">
+              <template v-for="c in result.characters" :key="c.characterId">
+                <span v-if="c.characterId === r.fromId" class="beatChapter">{{ c.name }}</span>
+              </template>
+              <span class="beatType">{{ RELATION_LABELS[r.type] ?? r.type }}</span>
+              <template v-for="c in result.characters" :key="c.characterId">
+                <span v-if="c.characterId === r.toId" class="beatChapter">{{ c.name }}</span>
+              </template>
+              <span class="beatStage">{{ CHANGE_LABELS[r.change] ?? r.change }}</span>
+              <span class="beatIntensity">强度 {{ r.intensity }}</span>
+              <span class="beatHook">第{{ r.startChapter }}~{{ r.endChapter }}章</span>
+            </div>
+            <div v-if="r.evidenceQuote" class="beatQuote">「{{ r.evidenceQuote }}」</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 节奏 -->
+      <div v-else-if="activeResultTab === 'pacing'" class="tabBody">
+        <div v-if="result.pacing.derived.opening_score != null" class="derivedRow">
+          <span>开篇分 <b>{{ result.pacing.derived.opening_score }}</b></span>
+          <span>平均冲突 <b>{{ result.pacing.derived.avg_conflict_intensity }}</b></span>
+          <span>爽点密度 <b>{{ result.pacing.derived.avg_highlight_density }}</b>/千字</span>
+          <span>对话占比 <b>{{ result.pacing.derived.avg_dialogue_ratio }}</b></span>
+          <span>平均弃书风险 <b>{{ result.pacing.derived.avg_drop_risk }}</b>/5</span>
+        </div>
+        <table class="dataTable">
+          <thead>
+            <tr><th>章</th><th>字数</th><th>节拍</th><th>爽点</th><th>冲突</th><th>密度</th><th>对话</th><th>钩子</th><th>风险</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in result.pacing.points" :key="p.chapterIndex" @click="jumpToChapter(p.chapterIndex)" class="clickable">
+              <td>{{ p.chapterIndex }}{{ p.carried ? "*" : "" }}</td>
+              <td>{{ p.charCount }}</td>
+              <td>{{ p.beatCount }}</td>
+              <td>{{ p.highlightCount }}</td>
+              <td>{{ p.conflictIntensity }}</td>
+              <td>{{ p.highlightDensity }}</td>
+              <td>{{ p.dialogueRatio }}</td>
+              <td>{{ p.hookStrength }}</td>
+              <td>
+                <span class="riskBarWrap"><span class="riskBar" :style="{ width: (p.dropRisk / 5) * 100 + '%' }" /></span>
+                {{ p.dropRisk }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="hint">带 * 的章无有效节拍，冲突强度沿用前一章。</div>
+        <div v-if="result.pacing.flags.length" class="flagsList">
+          <div v-for="(f, i) in result.pacing.flags" :key="i" class="flagItem">⚠ {{ f }}</div>
+        </div>
+      </div>
+
+      <!-- 质量 -->
+      <div v-else class="tabBody">
+        <div class="qualityGrid">
+          <div>文本覆盖率：{{ (result.coverage.charCoverage * 100).toFixed(1) }}%</div>
+          <div>窗口：成功 {{ result.coverage.chunksSucceeded }} / 失败 {{ result.coverage.chunksFailed }} / 共 {{ result.coverage.chunksTotal }}</div>
+          <div>节拍锚点已验证：{{ result.mergeStats.beatsVerified }}（未验证 {{ result.mergeStats.beatsUnverified }}）</div>
+          <div>锚点判重合并：{{ result.mergeStats.anchorDuplicates }} · 区间去重：{{ result.mergeStats.droppedDuplicates }}</div>
+          <div>爽点证据丢弃：{{ result.mergeStats.droppedQuotes }} · 规范化定位：{{ result.mergeStats.normalizedQuotes }}</div>
+          <div>关系证据置空：{{ result.mergeStats.relationQuotesDropped }}</div>
+        </div>
+        <div v-if="result.warnings.length" class="flagsList">
+          <div v-for="(w, i) in result.warnings" :key="i" class="flagItem">⚠ {{ w }}</div>
+        </div>
+        <div v-else class="hint">无质量告警。</div>
+      </div>
+    </section>
+
+    <!-- 接地聊天 -->
+    <section v-if="result" class="analysisSection analysisChat">
+      <div class="analysisSectionTitle">针对性聊天（依据拆文结果 + 原文检索）</div>
+      <div ref="chatListRef" class="chatList">
+        <div v-for="(m, i) in chatMessages" :key="i" class="chatMsg" :class="m.role">
+          <div class="chatBubble">{{ m.content }}</div>
+        </div>
+        <div v-if="chatMessages.length === 0" class="hint">
+          例如：「主角的目标什么时候转变的？」「第几章的冲突最强？」「王彪和林越的关系怎么变化的？」
+        </div>
+      </div>
+      <div class="chatInputRow">
+        <input
+          v-model="chatQuestion"
+          class="chatInput"
+          placeholder="针对拆文结果提问…"
+          :disabled="chatStreaming"
+          @keydown.enter="void sendQuestion()"
+        />
+        <button class="primaryBtn" :disabled="chatStreaming || !chatQuestion.trim()" @click="void sendQuestion()">
+          发送
+        </button>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.analysisPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  height: 100%;
+  overflow-y: auto;
+  font-size: 12px;
+}
+.analysisSection {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.analysisSectionTitle {
+  font-weight: 600;
+  font-size: 12px;
+  opacity: 0.9;
+}
+.rangeRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rangeLabel {
+  opacity: 0.8;
+}
+.rangeSelect {
+  flex: 1;
+  min-width: 0;
+  max-width: 220px;
+}
+.rangeCount {
+  width: 64px;
+}
+.rangeSelect,
+.rangeCount,
+.historySelect {
+  background: transparent;
+  color: inherit;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 4px;
+  padding: 3px 6px;
+}
+.rangeSummary {
+  opacity: 0.85;
+}
+.rangeHint {
+  opacity: 0.6;
+}
+.actionRow {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.primaryBtn,
+.abortBtn {
+  border: none;
+  border-radius: 4px;
+  padding: 5px 12px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.primaryBtn {
+  background: #2f7d4f;
+  color: #fff;
+}
+.primaryBtn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.abortBtn {
+  background: #a63d3d;
+  color: #fff;
+}
+.historySelect {
+  flex: 1;
+  min-width: 0;
+}
+.progressBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.progressBarWrap {
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(128, 128, 128, 0.25);
+  overflow: hidden;
+}
+.progressBar {
+  height: 100%;
+  background: #2f7d4f;
+  transition: width 0.3s;
+}
+.progressText {
+  opacity: 0.85;
+}
+.progressFailed {
+  color: #d07a3a;
+}
+.hint {
+  opacity: 0.55;
+  line-height: 1.5;
+}
+.hintWarn {
+  color: #d0a03a;
+}
+.hintError {
+  color: #d05a5a;
+  line-height: 1.5;
+}
+.analysisResult {
+  min-height: 0;
+}
+.resultHeader {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: baseline;
+}
+.resultTitle {
+  font-weight: 600;
+}
+.resultMeta {
+  opacity: 0.55;
+  font-size: 11px;
+}
+.resultMetaRow {
+  display: flex;
+  gap: 10px;
+  opacity: 0.8;
+  flex-wrap: wrap;
+}
+.tabRow {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.tabBtn {
+  background: transparent;
+  color: inherit;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 4px;
+  padding: 3px 8px;
+  cursor: pointer;
+  font-size: 11px;
+}
+.tabBtn.active {
+  background: rgba(128, 128, 128, 0.25);
+}
+.tabBody {
+  max-height: 46vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.empty {
+  opacity: 0.55;
+  padding: 8px 0;
+}
+.beatList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.beatItem {
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+}
+.beatItem:hover {
+  background: rgba(128, 128, 128, 0.12);
+}
+.beatTop {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.beatChapter {
+  font-weight: 600;
+}
+.beatType {
+  background: rgba(47, 125, 79, 0.25);
+  border-radius: 3px;
+  padding: 0 5px;
+}
+.beatStage,
+.beatHook {
+  opacity: 0.65;
+}
+.beatIntensity {
+  opacity: 0.8;
+}
+.beatVerified {
+  margin-left: auto;
+  font-size: 10px;
+  opacity: 0.6;
+}
+.beatVerified.ok {
+  color: #2f7d4f;
+}
+.beatVerified.bad {
+  color: #d0a03a;
+}
+.beatSummary {
+  line-height: 1.5;
+}
+.beatQuote {
+  opacity: 0.75;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.sub {
+  opacity: 0.65;
+  font-size: 11px;
+}
+.dataTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+.dataTable th,
+.dataTable td {
+  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+  padding: 3px 4px;
+  text-align: left;
+  white-space: nowrap;
+}
+.dataTable th {
+  opacity: 0.6;
+  font-weight: 500;
+}
+.clickable {
+  cursor: pointer;
+}
+.clickable:hover {
+  background: rgba(128, 128, 128, 0.12);
+}
+.derivedRow {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  opacity: 0.9;
+}
+.riskBarWrap {
+  display: inline-block;
+  width: 40px;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(128, 128, 128, 0.25);
+  vertical-align: middle;
+  margin-right: 4px;
+  overflow: hidden;
+}
+.riskBar {
+  display: block;
+  height: 100%;
+  background: #d05a5a;
+}
+.flagsList {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.flagItem {
+  color: #d0a03a;
+  line-height: 1.5;
+}
+.qualityGrid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  opacity: 0.9;
+  line-height: 1.6;
+}
+.analysisChat {
+  display: flex;
+  flex-direction: column;
+  min-height: 180px;
+}
+.chatList {
+  flex: 1;
+  min-height: 120px;
+  max-height: 32vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 6px;
+  padding: 6px;
+}
+.chatMsg {
+  display: flex;
+}
+.chatMsg.user {
+  justify-content: flex-end;
+}
+.chatBubble {
+  max-width: 88%;
+  border-radius: 8px;
+  padding: 5px 8px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.chatMsg.user .chatBubble {
+  background: rgba(47, 125, 79, 0.3);
+}
+.chatMsg.assistant .chatBubble {
+  background: rgba(128, 128, 128, 0.18);
+}
+.chatInputRow {
+  display: flex;
+  gap: 6px;
+}
+.chatInput {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  color: inherit;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+</style>

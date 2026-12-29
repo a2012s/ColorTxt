@@ -580,7 +580,9 @@ watch(showSettingsPanel, (open, wasOpen) => {
 watch(aiFeaturesEnabled, (en) => {
   if (
     !en &&
-    (sidebarTab.value === "aiAssistant" || sidebarTab.value === "character")
+    (sidebarTab.value === "aiAssistant" ||
+      sidebarTab.value === "analysis" ||
+      sidebarTab.value === "character")
   ) {
     sidebarTab.value = "files";
   }
@@ -3450,7 +3452,7 @@ function onSearchWithQuote(text: string) {
 }
 
 function openReaderSidebarTab(tab: ReaderSidebarTab) {
-  if (tab === "aiAssistant" && !aiFeaturesEnabled.value) return;
+  if ((tab === "aiAssistant" || tab === "analysis") && !aiFeaturesEnabled.value) return;
   sidebarTab.value = tab;
   showSidebar.value = true;
   if (chromeAutoHide.value) revealFullscreenSidebar();

@@ -56,6 +56,7 @@ import {
   validateGlobalShortcut,
 } from "./globalShortcuts";
 import { registerAiIpcHandlers } from "./registerAiIpc";
+import { registerAnalysisIpcHandlers } from "./registerAnalysisIpc";
 import { registerSecretsIpcHandlers } from "./registerSecretsIpc";
 import { registerTextConvertIpcHandlers } from "./registerTextConvertIpc";
 import {
@@ -1175,6 +1176,7 @@ function unknownQuoteAttributions(
   );
 
   registerAiIpcHandlers();
+  registerAnalysisIpcHandlers();
   registerVoiceReadIpcHandlers();
   registerBookSourceIpcHandlers();
   registerSecretsIpcHandlers();

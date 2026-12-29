@@ -33,6 +33,7 @@ import type {
 } from "../utils/readerAnnotations";
 import type { ReaderAnnotationRecord } from "../stores/fileMetaStore";
 import AiAssistantPanel from "./AiAssistantPanel.vue";
+import AnalysisPanel from "./AnalysisPanel.vue";
 import CharacterSidebarPanel from "./CharacterSidebarPanel.vue";
 import SearchPanel from "./SearchPanel.vue";
 import type ReaderMain from "./ReaderMain.vue";
@@ -763,6 +764,12 @@ function onPrimaryTabClick(tab: ReaderSidebarTab) {
   if (!props.panelExpanded) emit("requestExpandPanel");
 }
 
+/** 拆文面板点击节点/节奏行 → 复用 AI 助手的跳章链路（0-based 下标转 Chapter） */
+function onAnalysisJumpToChapter(chapterIdx: number) {
+  const ch = props.chapters[chapterIdx];
+  if (ch) emit("jumpToChapterFromAi", ch);
+}
+
 function bindChapterListRef(value: any) {
   chapterListRef.value = value;
 }
@@ -925,6 +932,17 @@ defineExpose({
           @click="onPrimaryTabClick('aiAssistant')"
         >
           <span class="activityIcon" v-html="icons.aiChat"></span>
+        </button>
+        <button
+          v-if="aiAssistantTabVisible"
+          type="button"
+          class="activityTabBtn"
+          :class="{ active: panelExpanded && activeTab === 'analysis' }"
+          title="拆文"
+          aria-label="拆文"
+          @click="onPrimaryTabClick('analysis')"
+        >
+          <span class="activityIcon" v-html="icons.mindmap"></span>
         </button>
         <button
           v-if="characterPortraitTabVisible"
@@ -1328,6 +1346,17 @@ defineExpose({
           @update:fullscreen-ai-assistant-popovers-open="
             aiAssistantPanelTeleportPopoversOpen = $event
           "
+        />
+      </div>
+      <div v-show="activeTab === 'analysis'" class="sidebarAiHost">
+        <AnalysisPanel
+          :session-file-path="currentFilePath"
+          :physical-reader-path="physicalReaderPath ?? null"
+          :chapters="chapters"
+          :active-chapter-idx="activeChapterIdx"
+          :reader-main-ref="readerMainRef ?? null"
+          :panel-visible="activeTab === 'analysis'"
+          @jump-to-chapter="onAnalysisJumpToChapter"
         />
       </div>
       <div v-show="activeTab === 'character'" class="sidebarAiHost">

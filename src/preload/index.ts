@@ -1,6 +1,12 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type { FileFilter } from "electron";
 import { EBOOK_CONVERT_DEFAULT_SUBDIR } from "@shared/ebookConvertPaths";
+import type {
+  AnalysisChatPayload,
+  AnalysisEvent,
+  AnalysisRun,
+  AnalysisStartPayload,
+} from "@shared/analysisTypes";
 import type { RawSystemFontFace } from "@shared/systemFontFace";
 import { CHARACTER_PORTRAIT_DEFAULT_SUBDIR } from "@shared/characterPortraitPaths";
 import {
@@ -1616,6 +1622,30 @@ const api = {
       TRANSLATION_IPC.translate,
       payload,
     ) as Promise<TranslationResponse>,
+  /** 小说拆文（结构分析 + 接地聊天） */
+  analysis: {
+    start: (payload: AnalysisStartPayload) =>
+      ipcRenderer.invoke("analysis:start", payload) as Promise<
+        { ok: true; requestId: number } | { ok: false; error: string }
+      >,
+    abort: (requestId: number) =>
+      ipcRenderer.invoke("analysis:abort", requestId) as Promise<{ ok: true }>,
+    runs: (bookHash: string) =>
+      ipcRenderer.invoke("analysis:runs", bookHash) as Promise<
+        Array<Omit<AnalysisRun, "result">>
+      >,
+    result: (runId: string) =>
+      ipcRenderer.invoke("analysis:result", runId) as Promise<AnalysisRun | null>,
+    chatStart: (payload: AnalysisChatPayload) =>
+      ipcRenderer.invoke("analysis:chat:start", payload) as Promise<
+        { ok: true } | { ok: false; error: string }
+      >,
+    onEvent: (cb: (payload: { requestId: number } & AnalysisEvent) => void) => {
+      const fn = (_: unknown, payload: { requestId: number } & AnalysisEvent) => cb(payload);
+      ipcRenderer.on("analysis:event", fn);
+      return () => ipcRenderer.off("analysis:event", fn);
+    },
+  },
 };
 
 contextBridge.exposeInMainWorld("colorTxt", api);

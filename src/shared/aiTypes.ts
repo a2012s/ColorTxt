@@ -800,6 +800,8 @@ export interface AIChatStreamPayload {
    * 用于「本章讲什么」等与当前章强相关的问题，不限于向量检索命中。
    */
   currentChapterText?: string;
+  /** 拆文结构摘要（节点清单/人物/关系/节奏结论），由「拆文」面板注入，回答问题优先依据 */
+  analysisContext?: string;
   deepThinking: boolean;
   /**
    * 为 true 时在系统提示中强化：勿透露当前阅读章节之后的剧情或结局向信息。

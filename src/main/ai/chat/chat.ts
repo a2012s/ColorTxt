@@ -60,6 +60,17 @@ function buildSystemPrompt(
     );
   }
 
+  const analysisCtx = (payload.analysisContext ?? "").trim();
+  if (analysisCtx) {
+    lines.push(
+      "## 拆文结构摘要（程序化拆解结果：情节节点清单/人物/关系/节奏结论）",
+      "回答剧情结构、节点顺序、人物关系与节奏问题时，优先依据本节；引用节点时注明章号。",
+      "",
+      analysisCtx,
+      "",
+    );
+  }
+
   if (deepThinking) {
     lines.push("请先简要列出依据的关键情节线索，再给出结论。", "");
   }

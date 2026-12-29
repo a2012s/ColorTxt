@@ -1,0 +1,254 @@
+/** 拆文面板状态机：章节范围选择 → 启动拆文（事件推进度）→ 结果加载 → 接地聊天。 */
+
+import { computed, onBeforeUnmount, onMounted, ref, type Ref } from "vue";
+import type { Chapter } from "../chapter";
+import type ReaderMain from "../components/ReaderMain.vue";
+import {
+  getChapterPlainTextByIndex,
+  type ReaderLinesSource,
+} from "../utils/currentChapterPlainText";
+import { hashBookBrowser } from "../utils/aiBookHash";
+import type {
+  AnalysisChapterInput,
+  AnalysisEvent,
+  AnalysisRun,
+  AnalysisRunResult,
+} from "@shared/analysisTypes";
+
+export type AnalysisStatus = "idle" | "running" | "done" | "error" | "aborted";
+
+type AnalysisStage = "CHUNKED" | "EXTRACTING" | "MERGED" | "COMPUTED" | "EXPORTED";
+
+export function useNovelAnalysis(opts: {
+  sessionFilePath: Ref<string | null>;
+  physicalReaderPath: Ref<string | null>;
+  chapters: Ref<Chapter[]>;
+  activeChapterIdx: Ref<number>;
+  readerMainRef: Ref<InstanceType<typeof ReaderMain> | null>;
+}) {
+  const bookHash = ref("");
+  const runs = ref<Array<Omit<AnalysisRun, "result">>>([]);
+  const currentRun = ref<AnalysisRun | null>(null);
+  const status = ref<AnalysisStatus>("idle");
+  const progress = ref({ stage: "CHUNKED" as AnalysisStage, done: 0, total: 0, failed: 0 });
+  const errorMessage = ref("");
+  const fromChapter = ref(1);
+  const count = ref(10);
+
+  const requestIdRef = ref(0);
+  let offAnalysisEvent: (() => void) | undefined;
+
+  const chapterCount = computed(() => opts.chapters.value.length);
+  const toChapter = computed(() =>
+    Math.min(Math.max(fromChapter.value, 1) + Math.max(count.value, 1) - 1, Math.max(chapterCount.value, 1)),
+  );
+  const rangeLabel = computed(() =>
+    chapterCount.value === 0 ? "（无章节）" : `第 ${fromChapter.value} ~ ${toChapter.value} 章`,
+  );
+
+  async function refreshBookHash() {
+    bookHash.value = "";
+    if (!opts.sessionFilePath.value || !opts.physicalReaderPath.value) return;
+    try {
+      const st = await window.colorTxt.stat(opts.physicalReaderPath.value);
+      if (!st.isFile) return;
+      bookHash.value = await hashBookBrowser(
+        opts.sessionFilePath.value,
+        st.size,
+        st.mtimeMs,
+      );
+    } catch {
+      bookHash.value = "";
+    }
+  }
+
+  async function collectRangeChapters(): Promise<AnalysisChapterInput[]> {
+    const reader = opts.readerMainRef.value as unknown as ReaderLinesSource | null;
+    const out: AnalysisChapterInput[] = [];
+    for (let i = fromChapter.value - 1; i < toChapter.value; i++) {
+      const ch = opts.chapters.value[i];
+      if (!ch) continue;
+      const text = getChapterPlainTextByIndex(reader, opts.chapters.value, i, 512_000);
+      out.push({ index: i + 1, title: ch.title || `第 ${i + 1} 章`, text });
+    }
+    return out;
+  }
+
+  function fileNameFromPath(p: string): string {
+    const parts = p.split(/[\\/]/);
+    return parts[parts.length - 1] ?? "未命名";
+  }
+
+  async function start() {
+    if (status.value === "running") return;
+    if (chapterCount.value === 0) {
+      status.value = "error";
+      errorMessage.value = "当前文件没有可拆的章节";
+      return;
+    }
+    if (!bookHash.value) await refreshBookHash();
+    if (!bookHash.value) {
+      status.value = "error";
+      errorMessage.value = "无法计算书籍标识（文件可能未保存到磁盘）";
+      return;
+    }
+    const chapters = await collectRangeChapters();
+    const totalChars = chapters.reduce((s, c) => s + c.text.length, 0);
+    if (totalChars === 0) {
+      status.value = "error";
+      errorMessage.value = "所选章节范围没有正文";
+      return;
+    }
+    const requestId = Date.now() + Math.floor(Math.random() * 1000);
+    requestIdRef.value = requestId;
+    status.value = "running";
+    errorMessage.value = "";
+    progress.value = { stage: "CHUNKED", done: 0, total: 0, failed: 0 };
+    const resp = await window.colorTxt.analysis.start({
+      requestId,
+      bookHash: bookHash.value,
+      filePath: opts.physicalReaderPath.value ?? opts.sessionFilePath.value ?? "",
+      fileName: fileNameFromPath(
+        opts.physicalReaderPath.value ?? opts.sessionFilePath.value ?? "未命名",
+      ),
+      from: fromChapter.value,
+      count: toChapter.value - fromChapter.value + 1,
+      chapters,
+    });
+    if (!resp.ok) {
+      status.value = "error";
+      errorMessage.value = resp.error;
+    }
+  }
+
+  function abort() {
+    if (requestIdRef.value) void window.colorTxt.analysis.abort(requestIdRef.value);
+  }
+
+  async function loadRuns() {
+    if (!bookHash.value) return;
+    try {
+      runs.value = await window.colorTxt.analysis.runs(bookHash.value);
+    } catch {
+      runs.value = [];
+    }
+  }
+
+  async function loadRun(runId: string) {
+    try {
+      const run = await window.colorTxt.analysis.result(runId);
+      currentRun.value = run;
+      if (run) status.value = "done";
+    } catch {
+      currentRun.value = null;
+    }
+  }
+
+  // ------------------------------------------------ 接地聊天
+  const chatMessages = ref<Array<{ role: "user" | "assistant"; content: string }>>([]);
+  const chatStreaming = ref(false);
+  const chatRequestIdRef = ref(0);
+
+  async function ask(question: string) {
+    const run = currentRun.value;
+    if (!run || !run.result || chatStreaming.value || !question.trim()) return;
+    const requestId = -(Date.now() + Math.floor(Math.random() * 1000)); // 负数避免与 AI 助手 requestId 冲突
+    chatRequestIdRef.value = requestId;
+    const userMsg = { role: "user" as const, content: question };
+    const assistantMsg = { role: "assistant" as const, content: "" };
+    chatMessages.value.push(userMsg, assistantMsg);
+    chatStreaming.value = true;
+
+    const offChunk = window.colorTxt.ai.onChatChunk((ev) => {
+      if (ev.requestId === requestId) assistantMsg.content += ev.delta;
+    });
+    const offDone = window.colorTxt.ai.onChatDone((ev) => {
+      if (ev.requestId !== requestId) return;
+      chatStreaming.value = false;
+      offChunk();
+      offDone();
+      offErr();
+    });
+    const offErr = window.colorTxt.ai.onChatError((ev) => {
+      if (ev.requestId !== requestId) return;
+      chatStreaming.value = false;
+      assistantMsg.content += `\n\n（错误：${ev.message}）`;
+      offChunk();
+      offDone();
+      offErr();
+    });
+
+    const resp = await window.colorTxt.analysis.chatStart({
+      requestId,
+      runId: run.runId,
+      question: question.trim(),
+      bookMeta: {
+        fileTitle: run.fileName,
+        chapterCount: chapterCount.value,
+        currentChapterIndex: opts.activeChapterIdx.value,
+        currentChapterTitle: opts.chapters.value[opts.activeChapterIdx.value]?.title ?? "",
+      },
+    });
+    if (!resp.ok) {
+      chatStreaming.value = false;
+      assistantMsg.content = resp.error;
+      offChunk();
+      offDone();
+      offErr();
+    }
+  }
+
+  onMounted(() => {
+    offAnalysisEvent = window.colorTxt.analysis.onEvent((payload) => {
+      if (payload.requestId !== requestIdRef.value) return;
+      const ev = payload as AnalysisEvent;
+      if (ev.type === "progress") {
+        progress.value = {
+          stage: ev.stage,
+          done: ev.chunksDone,
+          total: ev.chunksTotal,
+          failed: ev.chunksFailed,
+        };
+      } else if (ev.type === "done") {
+        status.value = "done";
+        currentRun.value = ev.run;
+        void loadRuns();
+      } else if (ev.type === "aborted") {
+        status.value = "aborted";
+      } else if (ev.type === "error") {
+        status.value = "error";
+        errorMessage.value = `${ev.code}：${ev.message}`;
+      }
+    });
+    void refreshBookHash().then(() => loadRuns());
+  });
+
+  onBeforeUnmount(() => {
+    offAnalysisEvent?.();
+    offAnalysisEvent = undefined;
+  });
+
+  return {
+    bookHash,
+    runs,
+    currentRun,
+    status,
+    progress,
+    errorMessage,
+    fromChapter,
+    count,
+    chapterCount,
+    toChapter,
+    rangeLabel,
+    chatMessages,
+    chatStreaming,
+    start,
+    abort,
+    loadRun,
+    loadRuns,
+    ask,
+    refreshBookHash,
+  };
+}
+
+export type NovelAnalysisResult = AnalysisRunResult;

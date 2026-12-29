@@ -6,5 +6,6 @@ export type ReaderSidebarTab =
   | "highlights"
   | "notes"
   | "aiAssistant"
+  | "analysis"
   | "character"
   | "search";
